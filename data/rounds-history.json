@@ -1,1 +1,43 @@
-[]
+[
+  {
+    "id": "round_1796819546671",
+    "roundNumber": 1,
+    "date": "2026-12-09T12:32",
+    "operator": "Piloto FrancoDroid",
+    "strategy": "Round Test Nacional",
+    "totalTimeSeconds": 135,
+    "totalScore": 80,
+    "notes": "Análise em 3 partes — Parte 1: Parte 1: M01 concluída parcialmente | Parte 2: Parte 2: M02 3 sementes soltas | Parte 3: Parte 3: M08 trepadeira baixada",
+    "missionResults": [
+      {
+        "missionId": "m_m01",
+        "missionCode": "M01",
+        "status": "partial",
+        "score": 20,
+        "attempts": 1,
+        "timeSpentSeconds": 45,
+        "notes": "[[Parte 1: 00:00–00:45] 00:20] Drone fora do tapete"
+      },
+      {
+        "missionId": "m_m02",
+        "missionCode": "M02",
+        "status": "completed",
+        "score": 30,
+        "attempts": 1,
+        "timeSpentSeconds": 45,
+        "notes": "[[Parte 2: 00:43–01:30] 01:10] 3 sementes soltas no pendúnculo"
+      },
+      {
+        "missionId": "m_m08",
+        "missionCode": "M08",
+        "status": "completed",
+        "score": 30,
+        "attempts": 1,
+        "timeSpentSeconds": 45,
+        "notes": "[[Parte 3: 01:28–02:15] 02:02] Trepadeira tocando tapete"
+      }
+    ],
+    "createdAt": 1796819546671,
+    "verifiedByAi": true
+  }
+]

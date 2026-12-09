@@ -133,19 +133,19 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       : 0;
 
   return (
-    <div className="max-w-4xl mx-auto space-y-6 fd-fade-up">
+    <div className="max-w-4xl mx-auto space-y-6">
       {/* Clean Header */}
-      <div className="text-center space-y-2 py-1">
-        <h1 className="text-3xl sm:text-4xl font-bold tracking-tight text-white text-balance">
+      <div className="space-y-1 border-b border-slate-800 pb-4">
+        <h1 className="text-2xl font-bold tracking-tight text-white">
           Histórico de Execuções
         </h1>
-        <p className="text-slate-400 text-sm max-w-md mx-auto leading-relaxed">
-          Acompanhe os rounds salvos, revise as pontuações arbitradas e compare a evolução de cada missão.
+        <p className="text-slate-400 text-sm">
+          Acompanhe os rounds salvos, compare pontuações e veja a evolução de cada missão.
         </p>
       </div>
 
       {/* Persistent Storage & Cloud Backup Strip */}
-      <div className="fd-panel rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="fd-surface rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="flex items-start sm:items-center gap-3 text-left">
           <div
             className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${
@@ -226,13 +226,13 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       </div>
 
       {/* Segmented Tabs */}
-      <div className="flex justify-center">
-        <div className="inline-flex p-1 rounded-xl bg-black/40 border border-white/10">
+      <div className="flex justify-start">
+        <div className="inline-flex p-1 rounded-lg bg-[#0b1120] border border-slate-800">
           <button
             onClick={() => setActiveTab('rounds')}
-            className={`px-4 py-1.5 rounded-lg text-xs font-medium transition-all ${
+            className={`px-4 py-1.5 rounded-md text-xs font-medium transition-colors ${
               activeTab === 'rounds'
-                ? 'fd-tab-active text-white'
+                ? 'bg-slate-800 text-cyan-300'
                 : 'text-slate-400 hover:text-white'
             }`}
           >
@@ -240,9 +240,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           </button>
           <button
             onClick={() => setActiveTab('mission_evolution')}
-            className={`px-4 py-1.5 rounded-lg text-xs font-medium transition-all ${
+            className={`px-4 py-1.5 rounded-md text-xs font-medium transition-colors ${
               activeTab === 'mission_evolution'
-                ? 'fd-tab-active text-white'
+                ? 'bg-slate-800 text-cyan-300'
                 : 'text-slate-400 hover:text-white'
             }`}
           >
@@ -253,7 +253,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
 
       {/* Comparison Floating Bar */}
       {selectedForCompare.length > 0 && (
-        <div className="fd-panel rounded-2xl p-3.5 flex items-center justify-between gap-3 fd-fade-up">
+        <div className="fd-surface rounded-xl p-3.5 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-xs">
             <span className="font-mono font-bold text-cyan-300">
               {selectedForCompare.length}/2
@@ -287,7 +287,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       {/* Main Tab 1: Rounds List */}
       {activeTab === 'rounds' && (
         <div className="space-y-4">
-          <div className="fd-card rounded-2xl p-3.5 flex flex-col sm:flex-row items-center gap-3">
+          <div className="fd-surface rounded-xl p-3.5 flex flex-col sm:flex-row items-center gap-3">
             <div className="relative flex-1 w-full">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
@@ -295,7 +295,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                 placeholder="Buscar por round, piloto ou anotação..."
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
-                className="w-full bg-black/40 border border-white/10 rounded-xl pl-9 pr-3 py-2 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-cyan-400 transition-colors"
+                className="w-full bg-[#0b1120] border border-slate-700 rounded-lg pl-9 pr-3 py-2 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-cyan-400 transition-colors"
               />
             </div>
 
@@ -303,7 +303,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
               <select
                 value={sortBy}
                 onChange={(e) => setSortBy(e.target.value as any)}
-                className="bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-xs text-slate-300 focus:outline-none focus:border-cyan-400"
+                className="bg-[#0b1120] border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-300 focus:outline-none focus:border-cyan-400"
               >
                 <option value="date_desc">Mais recentes</option>
                 <option value="score_desc">Maior pontuação</option>
@@ -313,11 +313,11 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           </div>
 
           {filteredRounds.length === 0 ? (
-            <div className="fd-card rounded-2xl p-12 text-center space-y-2">
+            <div className="fd-surface rounded-xl p-12 text-center space-y-2">
               <Trophy className="w-8 h-8 text-slate-600 mx-auto mb-2" />
               <h3 className="text-sm font-semibold text-white">Nenhum round gravado ainda</h3>
               <p className="text-xs text-slate-400 max-w-sm mx-auto">
-                Realize a primeira análise de vídeo para começar o histórico da equipe.
+                Analise seu primeiro vídeo ou foto para iniciar o histórico da equipe.
               </p>
             </div>
           ) : (
@@ -328,8 +328,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                 return (
                   <div
                     key={round.id}
-                    className={`fd-card fd-interactive rounded-2xl p-4 sm:p-5 ${
-                      isSelected ? 'border-cyan-400/50 bg-cyan-950/15' : ''
+                    className={`fd-surface rounded-xl p-4 sm:p-5 transition-colors ${
+                      isSelected ? 'border-cyan-500/60 bg-cyan-950/15' : ''
                     }`}
                   >
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -434,7 +434,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       {/* Main Tab 2: Mission Evolution */}
       {activeTab === 'mission_evolution' && (
         <div className="space-y-4">
-          <div className="fd-card rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="fd-surface rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <span className="text-xs font-semibold text-white">Selecione a Missão:</span>
             <div className="flex items-center gap-1.5 overflow-x-auto py-1">
               {(missions.length > 0 ? missions : [{ code: 'M01' }, { code: 'M02' }, { code: 'M03' }]).map(
@@ -442,10 +442,10 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                   <button
                     key={m.code}
                     onClick={() => setSelectedMissionCode(m.code)}
-                    className={`px-3 py-1.5 rounded-xl font-mono text-xs font-medium transition-all ${
+                    className={`px-3 py-1.5 rounded-lg font-mono text-xs font-medium border transition-colors ${
                       selectedMissionCode === m.code
-                        ? 'fd-tab-active text-cyan-300'
-                        : 'bg-white/[0.03] text-slate-400 hover:text-white'
+                        ? 'bg-slate-800 border-cyan-500/60 text-cyan-300'
+                        : 'bg-[#0b1120] border-slate-800 text-slate-400 hover:text-white'
                     }`}
                   >
                     {m.code}
@@ -455,7 +455,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             </div>
           </div>
 
-          <div className="fd-panel rounded-2xl p-6 space-y-4">
+          <div className="fd-surface rounded-xl p-6 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
                 <h3 className="text-xs font-semibold text-white">
@@ -524,9 +524,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
 
       {/* Comparison Modal */}
       {isCompareModalOpen && roundsToCompare.length === 2 && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
-          <div className="fd-panel rounded-3xl p-6 max-w-2xl w-full space-y-5 fd-fade-up">
-            <div className="flex items-center justify-between border-b border-white/10 pb-3">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80">
+          <div className="fd-surface rounded-xl p-6 max-w-2xl w-full space-y-5">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h3 className="text-sm font-semibold text-white">Comparativo de Execuções</h3>
               <button
                 onClick={() => setIsCompareModalOpen(false)}
@@ -538,7 +538,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
 
             <div className="grid grid-cols-2 gap-4">
               {roundsToCompare.map((r) => (
-                <div key={r.id} className="fd-card rounded-2xl p-4 space-y-3">
+                <div key={r.id} className="fd-surface-inset rounded-lg p-4 space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="font-mono text-xs font-bold text-white">
                       Round #{r.roundNumber}

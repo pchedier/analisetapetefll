@@ -13,12 +13,19 @@ import {
   ExternalLink,
   Loader2,
   CloudDownload,
+  BookOpen,
+  FileUp,
+  RotateCcw,
+  ChevronDown,
+  ChevronUp,
+  Search,
 } from 'lucide-react';
 import { parseFolderRelativePath, validateMissionReference } from '../utils/folderParser';
 import { StorageService } from '../services/storageService';
 import { BIOGLOW_OFFICIAL_MISSIONS } from '../data/bioglowMissions';
+import { DEFAULT_BIOGLOW_RULEBOOK } from '../data/bioglowRulebook';
 import { TEAM_DRIVE_GABARITO_URL } from '../data/teamConfig';
-import { Mission } from '../types/fll';
+import { Mission, RulebookKnowledge } from '../types/fll';
 import { hasBackendServer, loadStaticTeamGabarito } from '../services/clientAiEngine';
 
 export interface ReferencePhotoItem {
@@ -51,6 +58,9 @@ interface RejectedFileInfo {
 
 interface FolderReferenceViewProps {
   references: Record<string, FolderMissionReference>;
+  rulebookKnowledge?: RulebookKnowledge;
+  onUploadRulebookPdf?: (file: File) => Promise<void>;
+  onResetRulebook?: () => Promise<void>;
   onReferencesUpdated: (updated: Record<string, FolderMissionReference>) => void;
   onNavigateToAnalyze: () => void;
   onShowToast: (message: string, type: 'success' | 'error' | 'info') => void;
@@ -101,16 +111,55 @@ async function compressImageToBase64(file: File, maxDimension = 480): Promise<st
 
 export const FolderReferenceView: React.FC<FolderReferenceViewProps> = ({
   references,
+  rulebookKnowledge = DEFAULT_BIOGLOW_RULEBOOK,
+  onUploadRulebookPdf,
+  onResetRulebook,
   onReferencesUpdated,
   onNavigateToAnalyze,
   onShowToast,
 }) => {
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const pdfInputRef = useRef<HTMLInputElement>(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [isImportingDrive, setIsImportingDrive] = useState(false);
+  const [isUploadingPdf, setIsUploadingPdf] = useState(false);
+  const [isResettingRulebook, setIsResettingRulebook] = useState(false);
+  const [showRulebookDetails, setShowRulebookDetails] = useState(false);
+  const [ruleSearch, setRuleSearch] = useState('');
   const [driveUrlInput, setDriveUrlInput] = useState(TEAM_DRIVE_GABARITO_URL);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
   const [rejectedFiles, setRejectedFiles] = useState<RejectedFileInfo[]>([]);
+
+  const handleRulebookPdfSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !onUploadRulebookPdf) return;
+    if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
+      onShowToast('Envie apenas o arquivo PDF oficial do Livro de Regras.', 'error');
+      return;
+    }
+    setIsUploadingPdf(true);
+    try {
+      await onUploadRulebookPdf(file);
+      setShowRulebookDetails(true);
+    } catch (err: any) {
+      onShowToast(err?.message || 'Erro ao extrair regras do PDF oficial.', 'error');
+    } finally {
+      setIsUploadingPdf(false);
+    }
+  };
+
+  const handleResetRulebookClick = async () => {
+    if (!onResetRulebook) return;
+    setIsResettingRulebook(true);
+    try {
+      await onResetRulebook();
+    } catch (err: any) {
+      onShowToast(err?.message || 'Não foi possível restaurar o livro padrão.', 'error');
+    } finally {
+      setIsResettingRulebook(false);
+    }
+  };
 
   const handleImportFromDriveLink = async (customUrl?: string) => {
     const targetUrl = (customUrl ?? driveUrlInput).trim();
@@ -359,21 +408,191 @@ export const FolderReferenceView: React.FC<FolderReferenceViewProps> = ({
     onShowToast(`Missão ${code} removida do gabarito.`, 'info');
   };
 
+  const missionRulesList = Object.values(rulebookKnowledge.missions || {}).sort((a, b) =>
+    a.code.localeCompare(b.code)
+  );
+  const filteredMissionRules = missionRulesList.filter((r) => {
+    const q = ruleSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      r.code.toLowerCase().includes(q) ||
+      r.name.toLowerCase().includes(q) ||
+      r.zone.toLowerCase().includes(q) ||
+      r.scoringRules.toLowerCase().includes(q) ||
+      r.initialState.toLowerCase().includes(q)
+    );
+  });
+
   return (
-    <div className="max-w-4xl mx-auto space-y-6 fd-fade-up">
-      {/* Clean Page Title */}
-      <div className="text-center space-y-2 py-1">
-        <h1 className="text-3xl sm:text-4xl font-bold tracking-tight text-white text-balance">
-          Pastas de Referência
+    <div className="max-w-4xl mx-auto space-y-6">
+      <div className="space-y-1 border-b border-slate-800 pb-4">
+        <h1 className="text-2xl font-bold tracking-tight text-white">
+          Livro de Regras &amp; Gabarito
         </h1>
-        <p className="text-slate-400 text-sm max-w-xl mx-auto leading-relaxed">
-          Envie as pastas organizadas por código da missão e pontuação exata para que a IA compare visualmente cada estado do tapete.
+        <p className="text-slate-400 text-sm">
+          Base oficial BIOGLOW embutida para arbitragem rigorosa, treinamento com o PDF oficial e fotos de gabarito da equipe.
         </p>
+      </div>
+
+      {/* Official BIOGLOW Rulebook Knowledge Card */}
+      <div className="fd-surface rounded-xl p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center shrink-0">
+              <BookOpen className="w-5 h-5 text-cyan-300" />
+            </div>
+            <div>
+              <h2 className="text-sm font-bold text-white">
+                Livro de Regras Oficial (BIOGLOW)
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5 font-mono">
+                {rulebookKnowledge.source === 'built_in_plus_pdf' && rulebookKnowledge.pdfFileName
+                  ? `Dossiê Oficial + PDF: ${rulebookKnowledge.pdfFileName}`
+                  : 'Dossiê Oficial Embutido'}{' '}
+                · {missionRulesList.length} missões · {rulebookKnowledge.generalRules.length} regras gerais
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <input
+              ref={pdfInputRef}
+              type="file"
+              accept=".pdf,application/pdf"
+              onChange={handleRulebookPdfSelect}
+              className="hidden"
+            />
+            {onUploadRulebookPdf && (
+              <button
+                type="button"
+                disabled={isUploadingPdf}
+                onClick={() => pdfInputRef.current?.click()}
+                className="px-3.5 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-slate-950 font-semibold text-xs inline-flex items-center gap-1.5 transition-colors"
+              >
+                {isUploadingPdf ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Extraindo PDF com IA...</span>
+                  </>
+                ) : (
+                  <>
+                    <FileUp className="w-3.5 h-3.5" />
+                    <span>Enviar PDF Oficial</span>
+                  </>
+                )}
+              </button>
+            )}
+            {rulebookKnowledge.source === 'built_in_plus_pdf' && onResetRulebook && (
+              <button
+                type="button"
+                disabled={isResettingRulebook}
+                onClick={() => void handleResetRulebookClick()}
+                className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>{isResettingRulebook ? 'Restaurando...' : 'Restaurar Padrão'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {rulebookKnowledge.pdfSummaryNotes && (
+          <div className="fd-surface-inset rounded-lg p-3.5 text-xs text-slate-300 space-y-1">
+            <p className="font-semibold text-cyan-300">Notas extraídas do PDF oficial enviado:</p>
+            <p className="leading-relaxed">{rulebookKnowledge.pdfSummaryNotes}</p>
+          </div>
+        )}
+
+        <div className="border-t border-slate-800 pt-3">
+          <button
+            type="button"
+            onClick={() => setShowRulebookDetails((v) => !v)}
+            className="w-full flex items-center justify-between text-xs font-medium text-slate-300 hover:text-white"
+          >
+            <span>
+              Inspecionar critérios treinados na IA (Posição Inicial, Restrição de Equipamento &amp; Bases M13–M15)
+            </span>
+            {showRulebookDetails ? (
+              <ChevronUp className="w-4 h-4 text-slate-400 shrink-0" />
+            ) : (
+              <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
+            )}
+          </button>
+
+          {showRulebookDetails && (
+            <div className="mt-4 space-y-4">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                <div className="fd-surface-inset rounded-lg p-3.5 space-y-2">
+                  <p className="font-semibold text-white">Regras Gerais do Tapete</p>
+                  <ul className="space-y-1.5 text-slate-300 text-[11px] leading-relaxed">
+                    {rulebookKnowledge.generalRules.map((rule, i) => (
+                      <li key={i}>
+                        <span className="font-mono text-cyan-400 mr-1.5">{i + 1}.</span>
+                        {rule}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+
+                <div className="fd-surface-inset rounded-lg p-3.5 space-y-2">
+                  <p className="font-semibold text-white">Bases Intercambiáveis (M13, M14, M15)</p>
+                  <ul className="space-y-1.5 text-slate-300 text-[11px] leading-relaxed">
+                    {rulebookKnowledge.interchangeableDockRules.map((rule, i) => (
+                      <li key={i}>
+                        <span className="font-mono text-emerald-400 mr-1.5">•</span>
+                        {rule}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={ruleSearch}
+                  onChange={(e) => setRuleSearch(e.target.value)}
+                  placeholder="Filtrar missão por código, nome ou regra (ex: M15, grilo, tapete)..."
+                  className="w-full bg-[#0b1120] border border-slate-700 rounded-lg pl-9 pr-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-[380px] overflow-y-auto pr-1">
+                {filteredMissionRules.map((mr) => (
+                  <div key={mr.code} className="fd-surface-inset rounded-lg p-3.5 space-y-1.5 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <span className="font-mono font-bold text-cyan-300 mr-1.5">{mr.code}</span>
+                        <span className="font-semibold text-white">{mr.name}</span>
+                        <p className="text-[11px] text-slate-400">{mr.zone}</p>
+                      </div>
+                      {(mr.hasEquipmentConstraint || mr.interchangeableDock) && (
+                        <span className="text-[10px] font-mono text-amber-300 shrink-0">
+                          {mr.interchangeableDock ? 'Base variável' : 'Sem equipamento'}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-400 leading-snug">
+                      <strong className="text-slate-300">Inicial:</strong> {mr.initialState}
+                    </p>
+                    <p className="text-[11px] text-slate-200 leading-snug">
+                      <strong className="text-emerald-300">Pontuação:</strong> {mr.scoringRules}
+                    </p>
+                    <p className="text-[11px] text-amber-200/90 leading-snug">
+                      <strong className="text-amber-300">Atenção:</strong> {mr.commonTraps}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Strict Folder Formatting Alert (Rejected Files) */}
       {rejectedFiles.length > 0 && (
-        <div className="fd-panel rounded-2xl p-5 border border-rose-500/40 bg-rose-950/25 space-y-3 fd-fade-up">
+        <div className="fd-surface rounded-xl p-5 border-rose-500/40 bg-rose-950/25 space-y-3">
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-start gap-3">
               <div className="w-9 h-9 rounded-xl bg-rose-500/20 border border-rose-500/30 flex items-center justify-center shrink-0 mt-0.5">
@@ -417,8 +636,8 @@ export const FolderReferenceView: React.FC<FolderReferenceViewProps> = ({
 
       {/* Warning Banner for Missions Missing Required Number of Folders */}
       {invalidMissions.length > 0 && (
-        <div className="fd-panel rounded-2xl p-4 sm:p-5 border border-amber-500/35 bg-amber-950/20 flex items-start gap-3 fd-fade-up">
-          <div className="w-9 h-9 rounded-xl bg-amber-500/20 border border-amber-500/30 flex items-center justify-center shrink-0">
+        <div className="fd-surface rounded-xl p-4 sm:p-5 border-amber-500/35 bg-amber-950/20 flex items-start gap-3">
+          <div className="w-9 h-9 rounded-lg bg-amber-500/20 border border-amber-500/30 flex items-center justify-center shrink-0">
             <AlertTriangle className="w-5 h-5 text-amber-400" />
           </div>
           <div className="space-y-1">
@@ -433,7 +652,7 @@ export const FolderReferenceView: React.FC<FolderReferenceViewProps> = ({
       )}
 
       {/* Quick Import from Team Google Drive or Custom Drive Link */}
-      <div className="fd-panel rounded-3xl p-6 sm:p-7 space-y-4">
+      <div className="fd-surface rounded-xl p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-start gap-3">
             <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500/25 to-emerald-500/20 border border-cyan-400/35 flex items-center justify-center shrink-0">
@@ -515,10 +734,10 @@ export const FolderReferenceView: React.FC<FolderReferenceViewProps> = ({
       </div>
 
       {/* Main Folder Upload Card (Local Computer Folder) */}
-      <div className="fd-panel rounded-3xl p-6 sm:p-8 space-y-6">
+      <div className="fd-surface rounded-xl p-6 space-y-6">
         <div
           onClick={() => folderInputRef.current?.click()}
-          className="relative rounded-2xl p-8 sm:p-10 transition-all cursor-pointer text-center flex flex-col items-center justify-center min-h-[175px] border-2 border-dashed border-cyan-500/25 hover:border-cyan-400/60 bg-gradient-to-b from-cyan-500/[0.04] to-transparent hover:from-cyan-500/[0.08] group fd-interactive"
+          className="relative rounded-xl p-8 transition-colors cursor-pointer text-center flex flex-col items-center justify-center min-h-[160px] border border-dashed border-slate-700 hover:border-cyan-500/60 bg-[#0b1120] group"
         >
           <input
             ref={folderInputRef}
@@ -531,8 +750,8 @@ export const FolderReferenceView: React.FC<FolderReferenceViewProps> = ({
             className="hidden"
           />
 
-          <div className="w-14 h-14 mx-auto rounded-2xl bg-gradient-to-br from-cyan-500/20 to-emerald-500/20 border border-cyan-400/30 flex items-center justify-center text-cyan-300 group-hover:scale-105 transition-transform mb-3 shadow-lg shadow-cyan-500/10">
-            <FolderPlus className="w-6 h-6 text-cyan-300" />
+          <div className="w-12 h-12 mx-auto rounded-xl bg-slate-800 border border-slate-700 flex items-center justify-center text-cyan-400 mb-3">
+            <FolderPlus className="w-6 h-6 text-cyan-400" />
           </div>
 
           <h3 className="text-base font-semibold text-white">
@@ -544,7 +763,7 @@ export const FolderReferenceView: React.FC<FolderReferenceViewProps> = ({
         </div>
 
         {/* Visual Formatting Guide */}
-        <div className="fd-card rounded-2xl p-5 space-y-3">
+        <div className="fd-surface-inset rounded-xl p-5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-semibold text-white">
               <FolderTree className="w-4 h-4 text-cyan-400" />
@@ -657,9 +876,9 @@ export const FolderReferenceView: React.FC<FolderReferenceViewProps> = ({
               return (
                 <div
                   key={code}
-                  className={`fd-card fd-interactive rounded-2xl p-4 sm:p-5 space-y-3.5 relative group ${
+                  className={`fd-surface rounded-xl p-4 sm:p-5 space-y-3.5 relative group ${
                     validation.isValid
-                      ? 'border-white/10'
+                      ? 'border-slate-800'
                       : 'border-amber-500/40 bg-amber-950/15'
                   }`}
                 >

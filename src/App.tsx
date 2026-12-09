@@ -1,22 +1,29 @@
 import React, { useState, useEffect } from 'react';
 import type { User } from 'firebase/auth';
 import { Navbar, TabKey } from './components/Navbar';
-import { SimpleVideoAnalysisView } from './components/SimpleVideoAnalysisView';
+import { RoundCaptureView } from './components/RoundCaptureView';
+import { AiKeysView } from './components/AiKeysView';
 import { FolderReferenceView, FolderMissionReference } from './components/FolderReferenceView';
 import { HistoryView } from './components/HistoryView';
-import { ApiSettingsView } from './components/ApiSettingsView';
 import { ToastContainer, ToastMessage } from './components/Toast';
 import { StorageService } from './services/storageService';
 import { CloudSyncService } from './services/cloudSyncService';
+import { loadAiKeyVault, saveAiKeyVault } from './services/aiKeyVault';
+import { AiKeySlot, detectAiProviderFromKey } from './utils/aiFailoverPlan';
 import {
-  getSavedProviderConfig,
-  hasAnyConfiguredAiProvider,
+  getServerHealthStatus,
   hasBackendServer,
+  loadMatDockConfig,
+  loadRulebookKnowledge,
   loadStaticTeamGabarito,
-  validateGeminiKeyDirect,
+  resetRulebookKnowledge,
+  saveMatDockConfig,
+  uploadOfficialRulebookPdf,
+  validateAnyAiKey,
 } from './services/clientAiEngine';
+import { DEFAULT_BIOGLOW_RULEBOOK } from './data/bioglowRulebook';
 import { TEAM_DRIVE_GABARITO_URL } from './data/teamConfig';
-import { Round, Mission, AiTrainingExample } from './types/fll';
+import { Round, Mission, AiTrainingExample, MatDockConfig, RulebookKnowledge } from './types/fll';
 
 const LOCAL_FOLDER_STORAGE_KEY = 'francodroid_fll_folder_refs_v2';
 
@@ -27,12 +34,14 @@ export default function App() {
     StorageService.getAiTraining()
   );
   const [missions] = useState<Mission[]>(() => StorageService.getMissions());
+  const [keySlots, setKeySlots] = useState<AiKeySlot[]>(() => loadAiKeyVault());
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
-  const [isAiReady, setIsAiReady] = useState(false);
   const [isLoadingDriveGabarito, setIsLoadingDriveGabarito] = useState(false);
   const [cloudUser, setCloudUser] = useState<User | null>(null);
+  const [serverGeminiConfigured, setServerGeminiConfigured] = useState(false);
+  const [rulebookKnowledge, setRulebookKnowledge] = useState<RulebookKnowledge>(DEFAULT_BIOGLOW_RULEBOOK);
+  const [dockConfig, setDockConfig] = useState<MatDockConfig>(() => loadMatDockConfig());
 
-  // Folder references state (rehydrate url from base64 if deduplicated in storage)
   const [folderReferences, setFolderReferences] = useState<Record<string, FolderMissionReference>>(() => {
     try {
       const data = localStorage.getItem(LOCAL_FOLDER_STORAGE_KEY);
@@ -66,7 +75,6 @@ export default function App() {
     }
   });
 
-  // Toast Helper
   const showToast = (message: string, type: 'success' | 'error' | 'info' = 'info') => {
     const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     setToasts((prev) => [...prev, { id, type, message }]);
@@ -79,9 +87,14 @@ export default function App() {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   };
 
-  // 1. Always-on non-destructive sync between Browser localStorage <-> Server JSON disk
   useEffect(() => {
     let active = true;
+    getServerHealthStatus().then((health) => {
+      if (active) setServerGeminiConfigured(health.geminiConfigured);
+    });
+    loadRulebookKnowledge().then((kb) => {
+      if (active) setRulebookKnowledge(kb);
+    });
     CloudSyncService.bootstrapServerSync().then(({ rounds: mergedRounds, training: mergedTraining }) => {
       if (!active) return;
       setRounds(mergedRounds);
@@ -92,7 +105,6 @@ export default function App() {
     };
   }, []);
 
-  // 2. Real-time Firebase Firestore Cloud Sync when authenticated with Google
   useEffect(() => {
     let unsubCloud: (() => void) | null = null;
     const unsubAuth = CloudSyncService.subscribeAuth((user) => {
@@ -115,41 +127,11 @@ export default function App() {
     };
   }, []);
 
-  // Check user API key & restore cached server gabarito if browser storage empty
+  // Load cached gabarito automatically if user hasn't explicitly cleared it
   useEffect(() => {
-    const checkKeyStatus = async () => {
-      const cfg = getSavedProviderConfig();
-      const userKey = cfg.geminiKey;
-      const hasFallbackProvider = Boolean(cfg.groqKey || cfg.openRouterKey);
-
-      if (userKey) {
-        try {
-          if (await hasBackendServer()) {
-            const res = await fetch('./api/ai/validate-key', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ apiKey: userKey }),
-            });
-            const data = await res.json();
-            setIsAiReady(Boolean(data.valid) || hasFallbackProvider);
-          } else {
-            const data = await validateGeminiKeyDirect(userKey);
-            setIsAiReady(Boolean(data.valid) || hasFallbackProvider);
-          }
-          return;
-        } catch {
-          setIsAiReady(hasFallbackProvider);
-          return;
-        }
-      }
-      setIsAiReady(hasAnyConfiguredAiProvider());
-    };
-
-    checkKeyStatus();
-
     if (Object.keys(folderReferences).length === 0) {
-      const wasExplicitlyCleared = localStorage.getItem('francodroid_gabarito_cleared') === '1';
-      if (!wasExplicitlyCleared) {
+      const wasCleared = localStorage.getItem('francodroid_gabarito_cleared') === '1';
+      if (!wasCleared) {
         hasBackendServer().then(async (hasServer) => {
           if (hasServer) {
             try {
@@ -178,7 +160,6 @@ export default function App() {
     }
   }, []);
 
-  // Save folder references to localStorage (keeps compressed base64 when within quota, falls back cleanly)
   const handleUpdateReferences = (updated: Record<string, FolderMissionReference>) => {
     setFolderReferences(updated);
     try {
@@ -230,9 +211,7 @@ export default function App() {
     } catch {
       try {
         localStorage.setItem(LOCAL_FOLDER_STORAGE_KEY, JSON.stringify(serialize(false, true)));
-      } catch (e) {
-        console.warn('LocalStorage limit for folder refs:', e);
-      }
+      } catch {}
     }
 
     hasBackendServer().then((hasServer) => {
@@ -245,34 +224,24 @@ export default function App() {
     });
   };
 
-  const handleQuickSaveApiKey = async (rawKey: string): Promise<boolean> => {
+  const handleQuickSavePrimaryKey = async (rawKey: string): Promise<boolean> => {
     const trimmed = rawKey.trim();
     if (!trimmed) return false;
-    try {
-      let data: { valid: boolean; message?: string; quotaWarning?: boolean };
-      if (await hasBackendServer()) {
-        const res = await fetch('./api/ai/validate-key', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ apiKey: trimmed }),
-        });
-        data = await res.json();
-      } else {
-        data = await validateGeminiKeyDirect(trimmed);
-      }
-
-      if (data.valid) {
-        localStorage.setItem('francodroid_user_gemini_api_key', trimmed);
-        setIsAiReady(true);
-        showToast(data.message || 'Chave Gemini conectada!', data.quotaWarning ? 'info' : 'success');
-        return true;
-      }
-      showToast(data?.message || 'Chave inválida. Confira no Google AI Studio.', 'error');
-      return false;
-    } catch {
-      showToast('Erro de conexão ao validar chave.', 'error');
-      return false;
+    const provider = detectAiProviderFromKey(trimmed);
+    const check = await validateAnyAiKey(trimmed, provider);
+    if (check.valid) {
+      const nextSlots = loadAiKeyVault().map((s) =>
+        s.id === 1
+          ? { ...s, apiKey: trimmed, provider: check.provider, autoDetected: true }
+          : s
+      );
+      saveAiKeyVault(nextSlots);
+      setKeySlots(nextSlots);
+      showToast(check.message, check.quotaWarning ? 'info' : 'success');
+      return true;
     }
+    showToast(check.message, 'error');
+    return false;
   };
 
   const handleLoadTeamDriveGabarito = async () => {
@@ -301,7 +270,7 @@ export default function App() {
 
       handleUpdateReferences({ ...folderReferences, ...data.references });
       showToast(
-        `Gabarito da equipe carregado! ${data.missionCount} missões (${data.photoCount} fotos).`,
+        `Gabarito carregado! ${data.missionCount} missões (${data.photoCount} fotos).`,
         'success'
       );
     } catch (err: any) {
@@ -311,37 +280,32 @@ export default function App() {
     }
   };
 
-  // Cloud Sign-in / Sign-out
   const handleConnectCloud = async () => {
     try {
       const user = await CloudSyncService.signInWithGoogle();
-      showToast(
-        `Nuvem conectada (${user.email})! Histórico e treinos da IA serão salvos permanentemente.`,
-        'success'
-      );
+      showToast(`Nuvem conectada (${user.email}).`, 'success');
     } catch (err: any) {
       if (err?.code === 'auth/popup-closed-by-user') return;
       if (err?.code === 'auth/unauthorized-domain') {
         showToast(
-          `Adicione "${window.location.hostname}" em Firebase Console -> Authentication -> Domínios autorizados para usar login Google neste link. Seus dados locais continuam salvos!`,
+          `Adicione "${window.location.hostname}" em Domínios Autorizados do Firebase para usar login Google aqui.`,
           'info'
         );
         return;
       }
-      showToast(err?.message || 'Não foi possível conectar com a conta Google.', 'error');
+      showToast(err?.message || 'Não foi possível conectar com Google.', 'error');
     }
   };
 
   const handleDisconnectCloud = async () => {
     try {
       await CloudSyncService.signOutCloud();
-      showToast('Sincronização na nuvem pausada. Seus dados locais continuam salvos.', 'info');
+      showToast('Sincronização na nuvem pausada.', 'info');
     } catch {
-      showToast('Erro ao desconectar da nuvem.', 'error');
+      showToast('Erro ao desconectar.', 'error');
     }
   };
 
-  // Save Round to History (Local + Server + Cloud Firestore)
   const handleSaveToHistory = async (roundToSave: Round) => {
     try {
       const { updated, newRound } = await CloudSyncService.saveRoundEverywhere(
@@ -349,18 +313,11 @@ export default function App() {
         cloudUser
       );
       setRounds(updated);
-      showToast(
-        `Round #${newRound.roundNumber} salvo permanentemente (${newRound.totalScore} pts)!`,
-        'success'
-      );
+      showToast(`Round #${newRound.roundNumber} salvo (${newRound.totalScore} pts)!`, 'success');
       setActiveTab('history');
-    } catch (err: any) {
-      // Fallback: local + server already saved inside saveRoundEverywhere before Firestore error
+    } catch {
       setRounds(StorageService.getRounds());
-      showToast(
-        'Round salvo no navegador/servidor (verifique a nuvem para sincronizar online).',
-        'info'
-      );
+      showToast('Round salvo localmente (verifique login Google para nuvem).', 'info');
       setActiveTab('history');
     }
   };
@@ -369,7 +326,7 @@ export default function App() {
     try {
       const updated = await CloudSyncService.deleteRoundEverywhere(id, cloudUser);
       setRounds(updated);
-      showToast('Round removido do histórico com sucesso!', 'info');
+      showToast('Round removido.', 'info');
     } catch {
       setRounds(StorageService.getRounds());
       showToast('Round removido localmente.', 'info');
@@ -394,40 +351,47 @@ export default function App() {
       showToast(res.message, 'error');
       return;
     }
-
     const latestRounds = StorageService.getRounds();
     const latestTraining = StorageService.getAiTraining();
     setRounds(latestRounds);
     setTrainingExamples(latestTraining);
 
     await CloudSyncService.pushRoundsToServer(latestRounds, StorageService.getDeletedRoundIds());
-    await CloudSyncService.pushTrainingToServer(
-      latestTraining,
-      StorageService.getDeletedTrainingIds()
-    );
+    await CloudSyncService.pushTrainingToServer(latestTraining, StorageService.getDeletedTrainingIds());
     if (cloudUser) {
-      await CloudSyncService.pushAllLocalToCloud(latestRounds, latestTraining, cloudUser).catch(
-        () => {}
-      );
+      await CloudSyncService.pushAllLocalToCloud(latestRounds, latestTraining, cloudUser).catch(() => {});
     }
-
     showToast(res.message, 'success');
   };
 
-  return (
-    <div className="min-h-screen bg-[#060911] text-slate-100 flex flex-col selection:bg-cyan-500/30 selection:text-cyan-200 relative overflow-x-hidden">
-      {/* Subtle Ambient Robotics Backdrop */}
-      <div className="fixed top-0 left-1/2 -translate-x-1/2 w-[760px] h-[360px] bg-gradient-to-b from-cyan-500/12 via-emerald-500/5 to-transparent rounded-full blur-3xl pointer-events-none -z-10" />
-      <div className="fixed -bottom-40 left-1/4 w-[520px] h-[340px] bg-emerald-500/6 rounded-full blur-3xl pointer-events-none -z-10" />
-      <div className="fixed -bottom-40 right-1/4 w-[520px] h-[340px] bg-cyan-500/6 rounded-full blur-3xl pointer-events-none -z-10" />
+  const handleUpdateDockConfig = (next: MatDockConfig) => {
+    setDockConfig(next);
+    saveMatDockConfig(next);
+  };
 
-      {/* Top Navigation */}
+  const handleUploadRulebookPdf = async (file: File) => {
+    const geminiKey = keySlots.find((s) => s.provider === 'gemini' && Boolean(s.apiKey.trim()))?.apiKey.trim();
+    const updated = await uploadOfficialRulebookPdf(file, geminiKey);
+    setRulebookKnowledge(updated);
+    showToast(`PDF "${updated.pdfFileName || file.name}" treinado na IA com sucesso!`, 'success');
+  };
+
+  const handleResetRulebook = async () => {
+    const restored = await resetRulebookKnowledge();
+    setRulebookKnowledge(restored);
+    showToast('Livro de Regras restaurado para o banco oficial BIOGLOW.', 'info');
+  };
+
+  const activeKeysCount = keySlots.filter((s) => Boolean(s.apiKey.trim())).length;
+
+  return (
+    <div className="min-h-screen bg-[#0b1120] text-slate-100 flex flex-col selection:bg-cyan-500/30 selection:text-cyan-200">
       <Navbar
         activeTab={activeTab}
         onSelectTab={(tab) => setActiveTab(tab)}
         missionsCount={Object.keys(folderReferences).length}
         roundsCount={rounds.length}
-        isAiReady={isAiReady}
+        activeKeysCount={activeKeysCount}
         cloudUserEmail={cloudUser?.email || null}
         onCloudAction={() => {
           if (cloudUser) {
@@ -438,21 +402,21 @@ export default function App() {
         }}
       />
 
-      {/* Main Container */}
-      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
+      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
         {activeTab === 'analyze' && (
-          <SimpleVideoAnalysisView
+          <RoundCaptureView
             references={folderReferences}
-            isAiReady={isAiReady}
+            activeKeySlots={keySlots}
+            serverGeminiConfigured={serverGeminiConfigured}
             isLoadingDriveGabarito={isLoadingDriveGabarito}
             trainingExamples={trainingExamples}
-            cloudUserEmail={cloudUser?.email || null}
-            onQuickSaveApiKey={handleQuickSaveApiKey}
+            rulebookKnowledge={rulebookKnowledge}
+            dockConfig={dockConfig}
+            onDockConfigChange={handleUpdateDockConfig}
+            onQuickSavePrimaryKey={handleQuickSavePrimaryKey}
             onLoadTeamDriveGabarito={handleLoadTeamDriveGabarito}
             onSaveTrainingExamples={handleSaveTrainingExamples}
             onDeleteTrainingExample={handleDeleteTrainingExample}
-            onImportTrainingBackup={handleImportBackup}
-            onConnectCloud={handleConnectCloud}
             onNavigateToFolders={() => setActiveTab('folders')}
             onNavigateToApi={() => setActiveTab('api')}
             onSaveToHistory={handleSaveToHistory}
@@ -460,10 +424,9 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'folders' && (
-          <FolderReferenceView
-            references={folderReferences}
-            onReferencesUpdated={handleUpdateReferences}
+        {activeTab === 'api' && (
+          <AiKeysView
+            onVaultChanged={(nextSlots) => setKeySlots(nextSlots)}
             onNavigateToAnalyze={() => setActiveTab('analyze')}
             onShowToast={showToast}
           />
@@ -484,21 +447,22 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'api' && (
-          <ApiSettingsView
-            isAiReady={isAiReady}
+        {activeTab === 'folders' && (
+          <FolderReferenceView
+            references={folderReferences}
+            rulebookKnowledge={rulebookKnowledge}
+            onUploadRulebookPdf={handleUploadRulebookPdf}
+            onResetRulebook={handleResetRulebook}
+            onReferencesUpdated={handleUpdateReferences}
+            onNavigateToAnalyze={() => setActiveTab('analyze')}
             onShowToast={showToast}
-            onApiKeySaved={(_key, isValid) => {
-              setIsAiReady(isValid);
-            }}
           />
         )}
       </main>
 
-      {/* Clean Minimal Footer */}
-      <footer className="w-full max-w-5xl mx-auto px-4 sm:px-6 py-6 border-t border-white/[0.06] text-xs text-slate-500 flex flex-col sm:flex-row items-center justify-between gap-2">
-        <span className="font-medium text-slate-300">FrancoDroid FLL Analytics</span>
-        <span className="text-slate-500">Temporada BIOGLOW · Arbitragem por Visão Computacional</span>
+      <footer className="w-full max-w-6xl mx-auto px-4 sm:px-6 py-5 border-t border-slate-800/80 text-xs text-slate-500 flex flex-col sm:flex-row items-center justify-between gap-2">
+        <span className="font-medium text-slate-400">FrancoDroid FLL Analytics</span>
+        <span>Temporada BIOGLOW · Nacional</span>
       </footer>
 
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />

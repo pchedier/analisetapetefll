@@ -1,24 +1,156 @@
-import { GoogleGenAI, MediaResolution, ThinkingLevel, Type } from '@google/genai';
 import type { FolderMissionReference, ReferencePhotoItem } from '../components/FolderReferenceView';
 import { BIOGLOW_OFFICIAL_MISSIONS } from '../data/bioglowMissions';
+import {
+  applyRulebookConsistencyChecks,
+  buildRulebookRefereePromptSection,
+  DEFAULT_BIOGLOW_RULEBOOK,
+  DEFAULT_MAT_DOCK_CONFIG,
+} from '../data/bioglowRulebook';
 import { parseFolderRelativePath } from '../utils/folderParser';
-import type { AiTrainingExample } from '../types/fll';
+import type { AiTrainingExample, MatDockConfig, RulebookKnowledge } from '../types/fll';
+import {
+  AiKeySlot,
+  AiSlotProvider,
+  buildFailoverRouteQueue,
+  CaptureAnalysisMode,
+  computeVideoSegments,
+  detectAiProviderFromKey,
+  formatTimeMMSS,
+  mergeSegmentAnalyses,
+  providerDisplayName,
+  RouteCandidate,
+  SanitizedMissionDetection,
+  SanitizedSegmentAnalysis,
+} from '../utils/aiFailoverPlan';
+import { getActiveVaultSlots } from './aiKeyVault';
 
-let backendAvailablePromise: Promise<boolean> | null = null;
+export const SERVER_GEMINI_KEY_TOKEN = '__SERVER__';
+const RULEBOOK_LOCAL_STORAGE_KEY = 'francodroid_bioglow_rulebook_v1';
+const MAT_DOCK_CONFIG_STORAGE_KEY = 'francodroid_mat_dock_config_v1';
 
-/**
- * Checks whether the Express backend (/api/*) is active.
- * On GitHub Pages or static hosting, returns false quickly and caches the result.
- */
-export async function hasBackendServer(forceRefresh = false): Promise<boolean> {
-  if (typeof window === 'undefined') return false;
-  if (window.location.protocol === 'file:') return false;
+export function loadMatDockConfig(): MatDockConfig {
+  if (typeof window === 'undefined') return { ...DEFAULT_MAT_DOCK_CONFIG };
+  try {
+    const raw = localStorage.getItem(MAT_DOCK_CONFIG_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_MAT_DOCK_CONFIG };
+    const parsed = JSON.parse(raw);
+    const valid = (v: unknown) =>
+      v === 'mina' || v === 'cidade' || v === 'fazenda' || v === 'auto' ? v : 'auto';
+    return {
+      m13: valid(parsed?.m13),
+      m14: valid(parsed?.m14),
+      m15: valid(parsed?.m15),
+    };
+  } catch {
+    return { ...DEFAULT_MAT_DOCK_CONFIG };
+  }
+}
 
-  if (!backendAvailablePromise || forceRefresh) {
-    backendAvailablePromise = (async () => {
+export function saveMatDockConfig(config: MatDockConfig): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(MAT_DOCK_CONFIG_STORAGE_KEY, JSON.stringify(config));
+  } catch {
+    // ignore storage quota
+  }
+}
+
+export function saveLocalRulebookKnowledge(kb: RulebookKnowledge): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(RULEBOOK_LOCAL_STORAGE_KEY, JSON.stringify(kb));
+  } catch {
+    // ignore storage quota
+  }
+}
+
+export async function loadRulebookKnowledge(): Promise<RulebookKnowledge> {
+  if (await hasBackendServer()) {
+    try {
+      const res = await fetch('./api/rulebook', { cache: 'no-store' });
+      const data = await res.json().catch(() => null);
+      const kb = (data?.knowledge || data) as RulebookKnowledge | null;
+      if (res.ok && kb?.missions) {
+        saveLocalRulebookKnowledge(kb);
+        return kb;
+      }
+    } catch {
+      // fallback to local
+    }
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(RULEBOOK_LOCAL_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.missions) return parsed as RulebookKnowledge;
+      }
+    } catch {
+      // fallback to built-in
+    }
+  }
+  return DEFAULT_BIOGLOW_RULEBOOK;
+}
+
+export async function uploadOfficialRulebookPdf(
+  file: File,
+  optionalUserGeminiKey?: string
+): Promise<RulebookKnowledge> {
+  if (!(await hasBackendServer())) {
+    throw new Error('O envio de PDF oficial requer o servidor backend ativo.');
+  }
+  const formData = new FormData();
+  formData.append('file', file);
+  if (optionalUserGeminiKey && optionalUserGeminiKey !== SERVER_GEMINI_KEY_TOKEN) {
+    formData.append('apiKey', optionalUserGeminiKey);
+  }
+  const res = await fetch('./api/rulebook/pdf', {
+    method: 'POST',
+    body: formData,
+  });
+  const data = await res.json().catch(() => ({}));
+  const kb = (data?.knowledge || data?.rulebook) as RulebookKnowledge | undefined;
+  if (!res.ok || !kb?.missions) {
+    throw new Error(data?.error || `Falha ao processar o PDF oficial (HTTP ${res.status}).`);
+  }
+  saveLocalRulebookKnowledge(kb);
+  return kb;
+}
+
+export async function resetRulebookKnowledge(): Promise<RulebookKnowledge> {
+  if (await hasBackendServer()) {
+    try {
+      const res = await fetch('./api/rulebook/reset', { method: 'POST' });
+      const data = await res.json().catch(() => null);
+      const kb = (data?.knowledge || data) as RulebookKnowledge | null;
+      if (res.ok && kb?.missions) {
+        saveLocalRulebookKnowledge(kb);
+        return kb;
+      }
+    } catch {
+      // fallback below
+    }
+  }
+  saveLocalRulebookKnowledge(DEFAULT_BIOGLOW_RULEBOOK);
+  return DEFAULT_BIOGLOW_RULEBOOK;
+}
+
+export interface ServerHealthStatus {
+  hasServer: boolean;
+  geminiConfigured: boolean;
+}
+
+let serverHealthPromise: Promise<ServerHealthStatus> | null = null;
+
+export async function getServerHealthStatus(forceRefresh = false): Promise<ServerHealthStatus> {
+  if (typeof window === 'undefined') return { hasServer: false, geminiConfigured: false };
+  if (window.location.protocol === 'file:') return { hasServer: false, geminiConfigured: false };
+
+  if (!serverHealthPromise || forceRefresh) {
+    serverHealthPromise = (async () => {
       try {
         const ctrl = new AbortController();
-        const timer = window.setTimeout(() => ctrl.abort(), 1800);
+        const timer = window.setTimeout(() => ctrl.abort(), 1600);
         const res = await fetch('./api/health', {
           method: 'GET',
           cache: 'no-store',
@@ -28,165 +160,37 @@ export async function hasBackendServer(forceRefresh = false): Promise<boolean> {
 
         const ctype = (res.headers.get('content-type') || '').toLowerCase();
         if (!res.ok || !ctype.includes('application/json')) {
-          return false;
+          return { hasServer: false, geminiConfigured: false };
         }
         const data = await res.json();
-        return data?.status === 'ok';
+        return {
+          hasServer: data?.status === 'ok',
+          geminiConfigured: Boolean(data?.geminiConfigured),
+        };
       } catch {
-        return false;
+        return { hasServer: false, geminiConfigured: false };
       }
     })();
   }
 
-  return backendAvailablePromise;
+  return serverHealthPromise;
 }
 
-export const GEMINI_API_KEY_STORAGE_KEY = 'francodroid_user_gemini_api_key';
-export const GROQ_API_KEY_STORAGE_KEY = 'francodroid_user_groq_api_key';
-export const OPENROUTER_API_KEY_STORAGE_KEY = 'francodroid_user_openrouter_api_key';
-export const AI_PROVIDER_PREF_KEY = 'francodroid_ai_provider_pref';
-export const PREFERRED_GEMINI_MODEL_KEY = 'francodroid_preferred_gemini_model';
-
-export type AiProviderPref = 'auto' | 'gemini' | 'groq' | 'openrouter';
-
-export const SELECTABLE_GEMINI_MODELS = [
-  { id: 'auto', label: 'Automático (Alterna modelos se der 503)' },
-  { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash-Lite (Mais leve / Menos 503)' },
-  { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash (Rápido)' },
-  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (Padrão)' },
-  { id: 'gemma-3-27b-it', label: 'Gemma 3 27B (Servidor alternativo Google)' },
-  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Legado se liberado)' },
-];
-
-export function hasAnyConfiguredAiProvider(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    return Boolean(
-      (localStorage.getItem(GEMINI_API_KEY_STORAGE_KEY) || '').trim() ||
-        (localStorage.getItem(GROQ_API_KEY_STORAGE_KEY) || '').trim() ||
-        (localStorage.getItem(OPENROUTER_API_KEY_STORAGE_KEY) || '').trim()
-    );
-  } catch {
-    return false;
-  }
+export async function hasBackendServer(forceRefresh = false): Promise<boolean> {
+  const health = await getServerHealthStatus(forceRefresh);
+  return health.hasServer;
 }
 
-export function getSavedProviderConfig(): {
-  geminiKey: string;
-  groqKey: string;
-  openRouterKey: string;
-  providerPref: AiProviderPref;
-  preferredGeminiModel: string;
-} {
-  if (typeof window === 'undefined') {
-    return {
-      geminiKey: '',
-      groqKey: '',
-      openRouterKey: '',
-      providerPref: 'auto',
-      preferredGeminiModel: 'auto',
-    };
-  }
-  try {
-    const prefRaw = localStorage.getItem(AI_PROVIDER_PREF_KEY) || 'auto';
-    const providerPref: AiProviderPref =
-      prefRaw === 'gemini' || prefRaw === 'groq' || prefRaw === 'openrouter' ? prefRaw : 'auto';
-    return {
-      geminiKey: (localStorage.getItem(GEMINI_API_KEY_STORAGE_KEY) || '').trim(),
-      groqKey: (localStorage.getItem(GROQ_API_KEY_STORAGE_KEY) || '').trim(),
-      openRouterKey: (localStorage.getItem(OPENROUTER_API_KEY_STORAGE_KEY) || '').trim(),
-      providerPref,
-      preferredGeminiModel: (localStorage.getItem(PREFERRED_GEMINI_MODEL_KEY) || 'auto').trim() || 'auto',
-    };
-  } catch {
-    return {
-      geminiKey: '',
-      groqKey: '',
-      openRouterKey: '',
-      providerPref: 'auto',
-      preferredGeminiModel: 'auto',
-    };
-  }
-}
-
-const EXCLUDED_MODEL_KEYWORDS = [
-  'embedding',
-  'tts',
-  'transcribe',
-  'live',
-  'image',
-  'banana',
-  'lyria',
-  'veo',
-  'omni',
-  'decision',
-  'deep-research',
-  'robotics',
-  'computer-use',
-  'learnlm',
-  'aqa',
-  'bison',
-  'gecko',
-  'gemini-1.0',
-  'gemini-1.5',
-  'gemini-2.0',
-  'thinking',
-  '-pro',
-  'carbon',
-  'neon',
-  'argon',
-];
-
-const PREFERRED_MODEL_ORDER = [
+const DEFAULT_GEMINI_FALLBACK = [
   'gemini-4-hydrogen',
-  'gemini-3.8-flash',
+  'gemini-3.5-flash',
   'gemini-3.1-flash-lite',
-  'gemini-3-flash',
-  'gemini-3-flash-preview',
   'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
-  'gemma-3-27b-it',
-  'gemma-3-12b-it',
-];
-
-const DEFAULT_FALLBACK_MODELS = [
-  'gemini-4-hydrogen',
-  'gemini-3.8-flash',
-  'gemini-3.1-flash-lite',
-  'gemini-3-flash',
   'gemma-3-27b-it',
 ];
 
-function scoreModelRank(name: string): number {
-  const idx = PREFERRED_MODEL_ORDER.indexOf(name);
-  if (idx !== -1) return idx;
-  if (name.includes('flash-lite')) return 15;
-  if (name.includes('flash')) return 20;
-  if (name.startsWith('gemma-3-27b')) return 35;
-  if (name.startsWith('gemma-3-12b')) return 38;
-  if (name.startsWith('gemma-')) return 45;
-  return 60;
-}
-
-function extractJsonObjectFromText(rawText: string): any {
-  const cleaned = String(rawText || '')
-    .trim()
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-  try {
-    return JSON.parse(cleaned || '{}');
-  } catch {
-    const match = cleaned.match(/\{[\s\S]*\}/);
-    if (match) {
-      return JSON.parse(match[0]);
-    }
-    throw new Error('A IA retornou uma resposta fora do formato JSON esperado.');
-  }
-}
-
-function extractGeminiErrorText(err: any): string {
-  const raw = typeof err === 'string' ? err : String(err?.message || err || '');
+function extractErrorText(err: unknown): string {
+  const raw = typeof err === 'string' ? err : String((err as any)?.message || err || '');
   const trimmed = raw.trim();
   if (trimmed.startsWith('{') || trimmed.includes('"error"')) {
     try {
@@ -200,15 +204,15 @@ function extractGeminiErrorText(err: any): string {
         }
       }
     } catch {
-      // ignore JSON parse issues
+      // ignore parse failure
     }
   }
   return raw;
 }
 
-export function isTransientOverloadError(err: any): boolean {
-  const text = extractGeminiErrorText(err).toLowerCase();
-  const status = Number(err?.status || err?.code || 0);
+export function isTransientOverloadError(err: unknown): boolean {
+  const text = extractErrorText(err).toLowerCase();
+  const status = Number((err as any)?.status || (err as any)?.code || 0);
   return (
     status === 503 ||
     status === 429 ||
@@ -222,98 +226,101 @@ export function isTransientOverloadError(err: any): boolean {
     text.includes('temporarily') ||
     text.includes('resource_exhausted') ||
     text.includes('429') ||
-    text.includes('tempo limite')
+    text.includes('rate limit') ||
+    text.includes('tempo limite') ||
+    text.includes('abort')
   );
 }
 
-export function formatClientGeminiError(err: any): string {
-  const extracted = extractGeminiErrorText(err);
-  const lower = extracted.toLowerCase();
-
-  if (
-    lower.includes('api_key_invalid') ||
-    lower.includes('permission_denied') ||
-    lower.includes('[401]') ||
-    lower.includes('[403]')
-  ) {
-    return 'Sua chave da API Gemini parece inválida ou sem permissão. Verifique-a na aba "Configurar IA".';
-  }
-  if (
-    lower.includes('503') ||
-    lower.includes('unavailable') ||
-    lower.includes('high demand') ||
-    lower.includes('overloaded')
-  ) {
-    return 'Os servidores do Gemini estão com pico temporário de acesso (erro 503 — alta demanda). Tentamos automaticamente os modelos alternativos, mas todos estão ocupados agora. Aguarde ~15–30 segundos e clique em Analisar novamente.';
-  }
-  if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
-    return 'Cota gratuita da API Gemini temporariamente atingida. Aguarde ~20 segundos ou use "Dividir em Partes" / corte um trecho menor.';
-  }
-  if (
-    lower.includes('payload size exceeds') ||
-    lower.includes('token count') ||
-    lower.includes('too large') ||
-    lower.includes('413')
-  ) {
-    return 'Os dados enviados (vídeo + fotos do gabarito) excederam o limite da API gratuita. Tente informar as missões feitas ou cortar um trecho menor.';
-  }
-  if (lower.includes('404') || lower.includes('not_found')) {
-    return 'O modelo selecionado não está disponível na sua conta Gemini no momento. Tente novamente em instantes.';
-  }
-  if (lower.includes('tempo limite')) {
-    return extracted;
-  }
-  return extracted || 'Falha ao processar análise com a IA Gemini.';
+export function isAuthOrInvalidKeyError(err: unknown): boolean {
+  const text = extractErrorText(err).toLowerCase();
+  return (
+    text.includes('api_key_invalid') ||
+    text.includes('permission_denied') ||
+    text.includes('invalid api key') ||
+    text.includes('unauthorized') ||
+    text.includes('[401]') ||
+    text.includes('http 401') ||
+    text.includes('[403]')
+  );
 }
 
-async function discoverFlashModelsDirect(apiKey: string): Promise<string[]> {
+export function formatClientGeminiError(err: unknown): string {
+  const extracted = extractErrorText(err);
+  const lower = extracted.toLowerCase();
+
+  if (isAuthOrInvalidKeyError(err)) {
+    return 'Chave de IA inválida ou sem permissão. Confira na aba "Chaves de IA".';
+  }
+  if (lower.includes('503') || lower.includes('unavailable') || lower.includes('high demand') || lower.includes('overloaded')) {
+    return 'Todas as chaves/modelos ativos estão com pico temporário de acesso (erro 503). As partes já analisadas ficaram salvas — aguarde ~15s ou adicione uma Chave Reserva e clique em Continuar.';
+  }
+  if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota') || lower.includes('rate limit')) {
+    return 'Cota gratuita atingida nas chaves disponíveis. As partes concluídas foram salvas — aguarde ~20s ou adicione uma Chave Reserva e clique em Continuar.';
+  }
+  if (lower.includes('payload size') || lower.includes('token count') || lower.includes('too large') || lower.includes('413')) {
+    return 'O trecho enviado ultrapassou o limite de tamanho da API. Use o recorte de tempo abaixo para analisar uma saída por vez.';
+  }
+  return extracted || 'Falha ao processar análise com a IA.';
+}
+
+function extractJsonObjectFromText(rawText: string): any {
+  const cleaned = String(rawText || '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (!cleaned) {
+    throw new Error('A IA retornou resposta vazia.');
+  }
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const match = cleaned.match(/\{[\s\S]*\}/);
+    if (match) {
+      return JSON.parse(match[0]);
+    }
+    throw new Error('A IA retornou uma resposta fora do formato JSON esperado.');
+  }
+}
+
+// Per-key model discovery caches (5 min TTL)
+const geminiModelCache = new Map<string, { ts: number; models: string[] }>();
+const groqModelCache = new Map<string, { ts: number; models: string[] }>();
+let openRouterModelCache: { ts: number; models: string[] } | null = null;
+
+async function discoverGeminiModelsForKey(apiKey: string): Promise<string[]> {
+  const trimmed = apiKey.trim();
+  const useServerKey = !trimmed || trimmed === SERVER_GEMINI_KEY_TOKEN;
+  const cacheKey = useServerKey ? SERVER_GEMINI_KEY_TOKEN : trimmed;
+  const cacheHit = geminiModelCache.get(cacheKey);
+  if (cacheHit && Date.now() - cacheHit.ts < 5 * 60 * 1000) {
+    return cacheHit.models;
+  }
+
   try {
     const ctrl = new AbortController();
-    const timer = window.setTimeout(() => ctrl.abort(), 6000);
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=${encodeURIComponent(apiKey.trim())}`,
-      { signal: ctrl.signal }
-    );
+    const timer = window.setTimeout(() => ctrl.abort(), 7000);
+    const res = await fetch('./api/ai/gemini/discover', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        useServerKey,
+        apiKey: useServerKey ? undefined : trimmed,
+      }),
+      signal: ctrl.signal,
+    });
     window.clearTimeout(timer);
 
-    if (!res.ok) {
-      return [...DEFAULT_FALLBACK_MODELS];
-    }
-
-    const data = await res.json();
-    const models: any[] = Array.isArray(data?.models) ? data.models : [];
-
-    const valid = models
-      .filter((m) => {
-        const methods: string[] = Array.isArray(m?.supportedGenerationMethods)
-          ? m.supportedGenerationMethods
-          : [];
-        if (!methods.includes('generateContent')) return false;
-        const shortName = String(m?.name || '')
-          .replace(/^models\//, '')
-          .toLowerCase();
-        if (!shortName.startsWith('gemini-') && !shortName.startsWith('gemma-3-')) return false;
-        if (shortName.startsWith('gemma-3-') && !shortName.includes('27b') && !shortName.includes('12b')) {
-          return false;
-        }
-        return !EXCLUDED_MODEL_KEYWORDS.some((kw) => shortName.includes(kw));
-      })
-      .map((m) => String(m.name).replace(/^models\//, ''));
-
-    const ranked = Array.from(new Set(valid)).sort(
-      (a, b) => scoreModelRank(a) - scoreModelRank(b)
-    );
-    if (ranked.length === 0) return [...DEFAULT_FALLBACK_MODELS];
-    const topModels = ranked.slice(0, 6);
-    if (ranked.includes('gemma-3-27b-it') && !topModels.includes('gemma-3-27b-it')) {
-      topModels.push('gemma-3-27b-it');
-    }
-    if (ranked.includes('gemini-3.1-flash-lite') && !topModels.includes('gemini-3.1-flash-lite')) {
-      topModels.unshift('gemini-3.1-flash-lite');
-    }
-    return Array.from(new Set(topModels)).slice(0, 8);
+    if (!res.ok) return [...DEFAULT_GEMINI_FALLBACK];
+    const data = await res.json().catch(() => ({}));
+    const result: string[] = Array.isArray(data?.models) && data.models.length > 0
+      ? data.models
+      : [...DEFAULT_GEMINI_FALLBACK];
+    geminiModelCache.set(cacheKey, { ts: Date.now(), models: result });
+    return result;
   } catch {
-    return [...DEFAULT_FALLBACK_MODELS];
+    return [...DEFAULT_GEMINI_FALLBACK];
   }
 }
 
@@ -337,34 +344,37 @@ function scoreGroqVisionModel(modelObj: any): number {
   const id = String(modelObj?.id || '').toLowerCase();
   if (!id || GROQ_EXCLUDED_TEXT_ONLY.some((kw) => id.includes(kw))) return -1;
 
-  const hasExplicitVisionFlag =
+  const hasVisionFlag =
     modelObj?.vision === true ||
     modelObj?.capabilities?.vision === true ||
     (Array.isArray(modelObj?.input_modalities) && modelObj.input_modalities.includes('image'));
 
   if (id === 'qwen/qwen3.8-27b') return 1;
   if (id.includes('qwen') && (id.includes('vl') || id.includes('3.8'))) return 2;
-  if (hasExplicitVisionFlag) return 3;
+  if (hasVisionFlag) return 3;
   if (id.includes('vision') || id.includes('-vl') || id.includes('pixtral')) return 4;
   if (id.includes('llama-4')) return 5;
   if (id.includes('kimi') || id.includes('gemma-3')) return 6;
   return -1;
 }
 
-async function discoverGroqVisionModels(apiKey: string): Promise<{
-  models: string[];
-  hasConfirmedVision: boolean;
-}> {
-  const fallback = ['qwen/qwen3.8-27b', 'qwen/qwen3-vl-32b-instruct'];
+async function discoverGroqVisionModels(apiKey: string): Promise<string[]> {
+  const trimmed = apiKey.trim();
+  const cached = groqModelCache.get(trimmed);
+  if (cached && Date.now() - cached.ts < 5 * 60 * 1000) {
+    return cached.models;
+  }
+
+  const fallback = ['meta-llama/llama-4-scout-17b-16e-instruct', 'qwen/qwen3.8-27b'];
   try {
     const ctrl = new AbortController();
-    const timer = window.setTimeout(() => ctrl.abort(), 6500);
+    const timer = window.setTimeout(() => ctrl.abort(), 6000);
     const res = await fetch('https://api.groq.com/openai/v1/models', {
-      headers: { Authorization: `Bearer ${apiKey.trim()}` },
+      headers: { Authorization: `Bearer ${trimmed}` },
       signal: ctrl.signal,
     });
     window.clearTimeout(timer);
-    if (!res.ok) return { models: fallback, hasConfirmedVision: false };
+    if (!res.ok) return fallback;
     const data = await res.json().catch(() => ({}));
     const list: any[] = Array.isArray(data?.data) ? data.data : [];
     const scored = list
@@ -374,32 +384,27 @@ async function discoverGroqVisionModels(apiKey: string): Promise<{
       .sort((a, b) => a.rank - b.rank)
       .map((x) => x.id);
 
-    const unique = Array.from(new Set(scored));
-    if (unique.length > 0) {
-      return { models: unique.slice(0, 5), hasConfirmedVision: true };
-    }
-    return { models: [], hasConfirmedVision: false };
+    const unique = Array.from(new Set(scored)).slice(0, 4);
+    groqModelCache.set(trimmed, { ts: Date.now(), models: unique });
+    return unique;
   } catch {
-    return { models: fallback, hasConfirmedVision: false };
+    return fallback;
   }
 }
 
-let cachedOpenRouterFreeVision: { ts: number; models: string[] } | null = null;
-
 async function discoverOpenRouterVisionModels(): Promise<string[]> {
+  if (openRouterModelCache && Date.now() - openRouterModelCache.ts < 5 * 60 * 1000) {
+    return openRouterModelCache.models;
+  }
   const fallback = [
     'google/gemma-3-27b-it:free',
     'qwen/qwen2.5-vl-72b-instruct:free',
-    'qwen/qwen-2.5-vl-7b-instruct:free',
     'nvidia/nemotron-nano-12b-v2-vl:free',
     'openrouter/free',
   ];
-  if (cachedOpenRouterFreeVision && Date.now() - cachedOpenRouterFreeVision.ts < 5 * 60 * 1000) {
-    return cachedOpenRouterFreeVision.models;
-  }
   try {
     const ctrl = new AbortController();
-    const timer = window.setTimeout(() => ctrl.abort(), 6500);
+    const timer = window.setTimeout(() => ctrl.abort(), 6000);
     const res = await fetch('https://openrouter.ai/api/v1/models', { signal: ctrl.signal });
     window.clearTimeout(timer);
     if (!res.ok) return fallback;
@@ -416,31 +421,61 @@ async function discoverOpenRouterVisionModels(): Promise<string[]> {
       .map((m) => String(m.id))
       .sort((a, b) => {
         const rank = (id: string) =>
-          id.includes('gemma-3-27b')
-            ? 0
-            : id.includes('qwen') && id.includes('vl')
-            ? 1
-            : id.includes('gemma')
-            ? 2
-            : 3;
+          id.includes('gemma-3-27b') ? 0 : id.includes('qwen') && id.includes('vl') ? 1 : id.includes('gemma') ? 2 : 3;
         return rank(a) - rank(b);
       })
-      .slice(0, 5);
+      .slice(0, 4);
 
     const combined = Array.from(new Set([...freeVision, 'openrouter/free']));
-    cachedOpenRouterFreeVision = { ts: Date.now(), models: combined };
+    openRouterModelCache = { ts: Date.now(), models: combined };
     return combined;
   } catch {
     return fallback;
   }
 }
 
+async function validateGeminiKeyViaServer(
+  rawKey: string
+): Promise<{ valid: boolean; message: string; quotaWarning?: boolean }> {
+  const apiKey = rawKey.trim();
+  const useServerKey = !apiKey || apiKey === SERVER_GEMINI_KEY_TOKEN;
+  if (!useServerKey && (apiKey.length < 16 || /\s/.test(apiKey))) {
+    return { valid: false, message: 'Chave Gemini inválida ou incompleta.' };
+  }
+  try {
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 7500);
+    const r = await fetch('./api/ai/validate-key', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        useServerKey,
+        apiKey: useServerKey ? undefined : apiKey,
+      }),
+      signal: ctrl.signal,
+    });
+    window.clearTimeout(timer);
+    const ctype = (r.headers.get('content-type') || '').toLowerCase();
+    if (!ctype.includes('application/json')) {
+      return { valid: false, message: 'Servidor indisponível para validar a chave Gemini.' };
+    }
+    const json = await r.json();
+    return {
+      valid: Boolean(json?.valid),
+      message: json?.message || (json?.valid ? 'Chave Gemini conectada!' : 'Chave inválida.'),
+      quotaWarning: Boolean(json?.quotaWarning),
+    };
+  } catch {
+    return { valid: false, message: 'Falha de conexão com o servidor ao validar chave Gemini.' };
+  }
+}
+
 export async function validateGroqKeyDirect(
   rawKey: string
-): Promise<{ valid: boolean; message: string }> {
+): Promise<{ valid: boolean; message: string; quotaWarning?: boolean }> {
   const key = rawKey.trim();
   if (!key || key.length < 16 || /\s/.test(key)) {
-    return { valid: false, message: 'Chave Groq inválida ou incompleta (começa com gsk_).' };
+    return { valid: false, message: 'Chave Groq inválida (começa com gsk_).' };
   }
   try {
     const ctrl = new AbortController();
@@ -457,18 +492,15 @@ export async function validateGroqKeyDirect(
         .filter((m) => m?.active !== false && scoreGroqVisionModel(m) > 0)
         .map((m) => String(m.id));
       if (visionIds.length > 0) {
-        return {
-          valid: true,
-          message: `Chave Groq conectada! Modelo Vision ativo: ${visionIds[0]}.`,
-        };
+        return { valid: true, message: `Groq conectada (Vision: ${visionIds[0]}).` };
       }
       return {
         valid: true,
-        message:
-          'Chave Groq conectada! Atenção: sua conta Groq não listou modelos com Visão/Imagem no momento (recomenda-se ter também OpenRouter ou Gemini).',
+        quotaWarning: true,
+        message: 'Groq conectada, mas sem modelo Vision listado no momento (use como reserva).',
       };
     }
-    return { valid: false, message: `Chave Groq recusada (HTTP ${res.status}). Confira em console.groq.com.` };
+    return { valid: false, message: `Chave Groq recusada (HTTP ${res.status}).` };
   } catch {
     return { valid: false, message: 'Falha de conexão com a API Groq.' };
   }
@@ -476,10 +508,10 @@ export async function validateGroqKeyDirect(
 
 export async function validateOpenRouterKeyDirect(
   rawKey: string
-): Promise<{ valid: boolean; message: string }> {
+): Promise<{ valid: boolean; message: string; quotaWarning?: boolean }> {
   const key = rawKey.trim();
   if (!key || key.length < 16 || /\s/.test(key)) {
-    return { valid: false, message: 'Chave OpenRouter inválida ou incompleta (começa com sk-or-).' };
+    return { valid: false, message: 'Chave OpenRouter inválida (começa com sk-or-).' };
   }
   try {
     const ctrl = new AbortController();
@@ -490,80 +522,29 @@ export async function validateOpenRouterKeyDirect(
     });
     window.clearTimeout(timer);
     if (res.ok) {
-      return { valid: true, message: 'Chave OpenRouter conectada! Modelos gratuitos prontos.' };
+      return { valid: true, message: 'OpenRouter conectada! Modelos gratuitos de visão prontos.' };
     }
-    return { valid: false, message: `Chave OpenRouter recusada (HTTP ${res.status}). Confira em openrouter.ai.` };
+    return { valid: false, message: `Chave OpenRouter recusada (HTTP ${res.status}).` };
   } catch {
     return { valid: false, message: 'Falha de conexão com a API OpenRouter.' };
   }
 }
 
-export async function validateGeminiKeyDirect(
-  rawKey: string
-): Promise<{ valid: boolean; message: string; quotaWarning?: boolean }> {
-  const apiKey = rawKey.trim();
-  if (!apiKey) {
-    return { valid: false, message: 'Chave da API não fornecida.' };
+export async function validateAnyAiKey(
+  rawKey: string,
+  explicitProvider?: AiSlotProvider
+): Promise<{ valid: boolean; provider: AiSlotProvider; message: string; quotaWarning?: boolean }> {
+  const provider = explicitProvider || detectAiProviderFromKey(rawKey);
+  if (provider === 'groq') {
+    const res = await validateGroqKeyDirect(rawKey);
+    return { ...res, provider };
   }
-  if (apiKey.length < 16 || /\s/.test(apiKey)) {
-    return {
-      valid: false,
-      message: 'Chave incompleta ou com espaços. Copie a chave inteira gerada no Google AI Studio.',
-    };
+  if (provider === 'openrouter') {
+    const res = await validateOpenRouterKeyDirect(rawKey);
+    return { ...res, provider };
   }
-
-  try {
-    const ctrl = new AbortController();
-    const timer = window.setTimeout(() => ctrl.abort(), 6500);
-    const resp = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models?pageSize=20&key=${encodeURIComponent(apiKey)}`,
-      { signal: ctrl.signal }
-    );
-    window.clearTimeout(timer);
-
-    if (resp.ok) {
-      return {
-        valid: true,
-        message: 'Chave Gemini validada e conectada com sucesso!',
-      };
-    }
-
-    const errJson = await resp.json().catch(() => ({}));
-    const rawMsg = String(errJson?.error?.message || `HTTP ${resp.status}`);
-    const lower = rawMsg.toLowerCase();
-
-    if (resp.status === 429 || lower.includes('quota') || lower.includes('resource_exhausted')) {
-      return {
-        valid: true,
-        quotaWarning: true,
-        message:
-          'Chave conectada! (A cota gratuita está momentaneamente cheia, aguarde ~20s se ocorrer erro ao analisar).',
-      };
-    }
-
-    if (resp.status === 503 || lower.includes('unavailable') || lower.includes('high demand')) {
-      return {
-        valid: true,
-        quotaWarning: true,
-        message:
-          'Chave reconhecida! (Servidor do Google com pico temporário de acesso 503 — tente analisar em alguns segundos).',
-      };
-    }
-
-    if (resp.status === 400 || resp.status === 401 || resp.status === 403 || lower.includes('api_key_invalid')) {
-      return {
-        valid: false,
-        message: 'Chave inválida ou bloqueada. Copie a chave correta no Google AI Studio.',
-      };
-    }
-
-    return { valid: false, message: `Erro na chave Gemini: ${rawMsg}` };
-  } catch {
-    return {
-      valid: false,
-      message: 'Não foi possível alcançar a API do Google Gemini. Confira sua internet.',
-    };
-  }
+  const serverRes = await validateGeminiKeyViaServer(rawKey);
+  return { ...serverRes, provider: 'gemini' };
 }
 
 export async function loadStaticTeamGabarito(): Promise<{
@@ -608,12 +589,7 @@ export async function loadStaticTeamGabarito(): Promise<{
       };
 
       const parsed = parseFolderRelativePath(`Drive/${code}/${t?.label || tierKey}/foto.jpg`);
-      const state = parsed.isValid
-        ? parsed.state
-        : Number(t?.points) === 0
-        ? 'incompleta'
-        : 'completa';
-
+      const state = parsed.isValid ? parsed.state : Number(t?.points) === 0 ? 'incompleta' : 'completa';
       if (state === 'completa') ref.completaFiles.push(...files);
       else if (state === 'parcial') ref.parcialFiles.push(...files);
       else ref.incompletaFiles.push(...files);
@@ -631,54 +607,123 @@ export async function loadStaticTeamGabarito(): Promise<{
   };
 }
 
-function formatSecShort(sec: number): string {
-  const s = Math.max(0, Math.round(sec));
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
-}
-
-function fileToBase64Raw(file: File): Promise<string> {
+/**
+ * Compresses an uploaded smartphone photo to a crisp max-1280px JPEG so analysis is fast and payload-safe.
+ */
+async function compressPhotoForAnalysis(file: File, maxDim = 1280, quality = 0.82): Promise<string> {
   return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result || '');
-      const idx = result.indexOf(';base64,');
-      resolve(idx >= 0 ? result.slice(idx + 8) : result);
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      try {
+        let w = img.naturalWidth || img.width || 1280;
+        let h = img.naturalHeight || img.height || 720;
+        if (w > maxDim || h > maxDim) {
+          if (w >= h) {
+            h = Math.max(2, Math.round((h * maxDim) / w));
+            w = maxDim;
+          } else {
+            w = Math.max(2, Math.round((w * maxDim) / h));
+            h = maxDim;
+          }
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('Canvas indisponível');
+        ctx.drawImage(img, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL('image/jpeg', quality);
+        URL.revokeObjectURL(url);
+        resolve(dataUrl.split(';base64,')[1] || '');
+      } catch (err) {
+        URL.revokeObjectURL(url);
+        reject(err);
+      }
     };
-    reader.onerror = () => reject(new Error('Falha ao ler arquivo no navegador.'));
-    reader.readAsDataURL(file);
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('Não foi possível abrir a imagem selecionada.'));
+    };
+    img.src = url;
   });
 }
 
-function probeBrowserVideoDuration(file: File): Promise<number> {
+export function probeBrowserVideoDuration(file: File): Promise<number> {
   return new Promise((resolve) => {
     const video = document.createElement('video');
     video.preload = 'metadata';
+    video.muted = true;
     const url = URL.createObjectURL(file);
+    let finished = false;
     const done = (dur: number) => {
+      if (finished) return;
+      finished = true;
       URL.revokeObjectURL(url);
+      video.removeAttribute('src');
       resolve(Number.isFinite(dur) && dur > 0 ? dur : 0);
     };
-    video.onloadedmetadata = () => done(video.duration);
+    video.onloadedmetadata = () => {
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        done(video.duration);
+        return;
+      }
+      // Handle WebM/Android recordings with Infinity duration metadata
+      if (video.duration === Infinity) {
+        video.ontimeupdate = () => {
+          video.ontimeupdate = null;
+          const resolvedDur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : video.currentTime;
+          video.currentTime = 0;
+          done(resolvedDur);
+        };
+        try {
+          video.currentTime = 1e6;
+        } catch {
+          done(0);
+        }
+      } else {
+        done(0);
+      }
+    };
     video.onerror = () => done(0);
     window.setTimeout(() => done(0), 5000);
     video.src = url;
   });
 }
 
-/**
- * Extracts crisp 720p JPEG keyframes with exact timestamps from a local File inside the browser.
- * Allows analyzing even large 60-100 MB videos on static GitHub Pages without FFmpeg!
- */
+function isCanvasFrameMostlyBlack(ctx: CanvasRenderingContext2D, w: number, h: number): boolean {
+  try {
+    const sampleW = Math.min(32, w);
+    const sampleH = Math.min(24, h);
+    const data = ctx.getImageData(0, 0, sampleW, sampleH).data;
+    // Actually sample across the full frame using step
+    const full = ctx.getImageData(0, 0, w, h).data;
+    const stepX = Math.max(1, Math.floor(w / 12));
+    const stepY = Math.max(1, Math.floor(h / 9));
+    let maxVal = 0;
+    for (let y = 0; y < h; y += stepY) {
+      for (let x = 0; x < w; x += stepX) {
+        const idx = (y * w + x) * 4;
+        const m = Math.max(full[idx], full[idx + 1], full[idx + 2]);
+        if (m > maxVal) maxVal = m;
+        if (maxVal >= 12) return false;
+      }
+    }
+    void data;
+    return maxVal < 12;
+  } catch {
+    return false;
+  }
+}
+
 async function extractVideoSegmentKeyframes(
   file: File,
   startSec: number,
   endSec: number,
-  maxFrames = 7,
+  targetFrames: number,
   signal?: AbortSignal,
-  targetWidth = 640,
-  jpegQuality = 0.72
+  targetWidth = 800,
+  jpegQuality = 0.8
 ): Promise<Array<{ timestampSec: number; base64Data: string }>> {
   return new Promise((resolve, reject) => {
     const video = document.createElement('video');
@@ -710,17 +755,15 @@ async function extractVideoSegmentKeyframes(
     };
     signal?.addEventListener('abort', abortHandler, { once: true });
 
+    let started = false;
+
     const loadGuardTimer = window.setTimeout(() => {
-      if (settled) return;
+      if (settled || started) return;
       settled = true;
       signal?.removeEventListener('abort', abortHandler);
       cleanup();
-      reject(
-        new Error(
-          'O navegador demorou para abrir este vídeo (>12s). Tente cortar ou converter para MP4 padrão.'
-        )
-      );
-    }, 12000);
+      reject(new Error('O navegador demorou para abrir este vídeo (>25s). Tente outro formato MP4 padrão.'));
+    }, 25000);
 
     video.onerror = () => {
       if (settled) return;
@@ -728,20 +771,32 @@ async function extractVideoSegmentKeyframes(
       window.clearTimeout(loadGuardTimer);
       signal?.removeEventListener('abort', abortHandler);
       cleanup();
-      reject(new Error('O navegador não conseguiu decodificar este vídeo. Tente converter para MP4 padrão.'));
+      reject(new Error('O navegador não conseguiu decodificar este vídeo (codec não suportado). Tente MP4 H.264.'));
     };
 
     const runExtraction = async () => {
-      if (settled) return;
+      if (settled || started) return;
+      if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) return;
+      started = true;
       window.clearTimeout(loadGuardTimer);
       try {
-        const safeDur = Math.max(1, video.duration || endSec || 30);
-        const clampedStart = Math.max(0, Math.min(startSec, safeDur - 0.5));
+        // Wake up hardware decoder on mobile/desktop Chrome & Safari with a tiny muted play/pause pulse
+        try {
+          await video.play();
+          video.pause();
+        } catch {
+          // autoplay policy may block in background tabs; seek still works
+        }
+
+        const probedDur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+        const safeDur = Math.max(1, probedDur || endSec || 30);
+        const rawStart = Math.max(0, Math.min(startSec, safeDur - 0.5));
+        const clampedStart = rawStart === 0 && safeDur > 2 ? 0.12 : rawStart;
         const clampedEnd = Math.max(clampedStart + 0.5, Math.min(endSec, safeDur));
         const span = clampedEnd - clampedStart;
 
-        const targetCount = Math.max(3, Math.min(maxFrames, Math.ceil(span / 2.2) + 1));
-        const step = targetCount > 1 ? span / (targetCount - 1) : 0;
+        const frameCount = Math.max(2, Math.min(targetFrames, Math.ceil(span / 1.5) + 1));
+        const step = frameCount > 1 ? span / (frameCount - 1) : 0;
 
         const srcW = video.videoWidth || 640;
         const srcH = video.videoHeight || 360;
@@ -751,29 +806,52 @@ async function extractVideoSegmentKeyframes(
         const canvas = document.createElement('canvas');
         canvas.width = targetW;
         canvas.height = targetH;
-        const ctx = canvas.getContext('2d');
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
         if (!ctx) throw new Error('Canvas indisponível para extrair quadros.');
 
-        for (let i = 0; i < targetCount; i++) {
+        let nonBlackCount = 0;
+        for (let i = 0; i < frameCount; i++) {
           if (signal?.aborted) throw new Error('ABORTED');
-          const t = Math.min(safeDur - 0.15, clampedStart + i * step);
+          const t = Math.min(safeDur - 0.12, clampedStart + i * step);
 
-          await new Promise<void>((resSeek) => {
-            const onSeeked = () => {
-              video.removeEventListener('seeked', onSeeked);
-              resSeek();
-            };
-            video.addEventListener('seeked', onSeeked, { once: true });
-            video.currentTime = t;
-            window.setTimeout(resSeek, 750);
-          });
+          if (Math.abs(video.currentTime - t) < 0.04) {
+            await new Promise((r) => window.setTimeout(r, 60));
+          } else {
+            await new Promise<void>((resSeek) => {
+              let done = false;
+              const finishSeek = () => {
+                if (done) return;
+                done = true;
+                video.removeEventListener('seeked', finishSeek);
+                resSeek();
+              };
+              video.addEventListener('seeked', finishSeek, { once: true });
+              video.currentTime = t;
+              window.setTimeout(finishSeek, 1800);
+            });
+            await new Promise((r) => window.setTimeout(r, 30));
+          }
 
           ctx.drawImage(video, 0, 0, targetW, targetH);
+          if (isCanvasFrameMostlyBlack(ctx, targetW, targetH)) {
+            await new Promise((r) => window.setTimeout(r, 120));
+            ctx.drawImage(video, 0, 0, targetW, targetH);
+          }
+          if (!isCanvasFrameMostlyBlack(ctx, targetW, targetH)) {
+            nonBlackCount++;
+          }
+
           const dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
           const b64 = dataUrl.split(';base64,')[1] || '';
           if (b64) {
             frames.push({ timestampSec: t, base64Data: b64 });
           }
+        }
+
+        if (frames.length === 0 || nonBlackCount === 0) {
+          throw new Error(
+            'Não foi possível capturar imagem nítida deste vídeo no navegador (quadros pretos/codec incompatível). Converta para MP4 H.264 ou envie uma foto final da mesa.'
+          );
         }
 
         if (settled) return;
@@ -793,22 +871,24 @@ async function extractVideoSegmentKeyframes(
     video.onloadeddata = () => {
       void runExtraction();
     };
+    video.oncanplay = () => {
+      void runExtraction();
+    };
+    video.onloadedmetadata = () => {
+      void runExtraction();
+    };
     video.src = objectUrl;
+    video.load();
     if (video.readyState >= 2) {
       void runExtraction();
     }
   });
 }
 
-/**
- * Stitches a sequence of timestamped video frames into ONE single crisp timeline grid JPEG.
- * Drastically cuts token cost & request count so 60s+ videos run in 1 single API call across
- * Gemini Flash-Lite, Gemma 3, Groq Vision, and OpenRouter Free!
- */
 async function stitchFramesIntoStoryboard(
   frames: Array<{ timestampSec: number; base64Data: string }>,
   cols = 3,
-  cellWidth = 384,
+  cellWidth = 360,
   jpegQuality = 0.72
 ): Promise<{ base64Data: string; timestamps: string[] }> {
   const count = frames.length;
@@ -819,8 +899,8 @@ async function stitchFramesIntoStoryboard(
       (f) =>
         new Promise<{ img: HTMLImageElement; ts: string }>((resolve, reject) => {
           const img = new Image();
-          img.onload = () => resolve({ img, ts: formatSecShort(f.timestampSec) });
-          img.onerror = () => reject(new Error('Falha ao montar mosaico de quadros.'));
+          img.onload = () => resolve({ img, ts: formatTimeMMSS(f.timestampSec) });
+          img.onerror = () => reject(new Error('Falha ao montar painel cronológico.'));
           img.src = `data:image/jpeg;base64,${f.base64Data}`;
         })
     )
@@ -828,13 +908,13 @@ async function stitchFramesIntoStoryboard(
 
   const firstImg = loadedImgs[0]?.img;
   const aspect = firstImg && firstImg.naturalWidth > 0 ? firstImg.naturalHeight / firstImg.naturalWidth : 9 / 16;
-  const cellHeight = Math.max(120, Math.round(cellWidth * aspect));
+  const cellHeight = Math.min(460, Math.max(120, Math.round(cellWidth * aspect)));
 
   const canvas = document.createElement('canvas');
   canvas.width = cols * cellWidth;
   canvas.height = rows * cellHeight;
   const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Canvas indisponível para montar storyboard.');
+  if (!ctx) throw new Error('Canvas indisponível para montar painel.');
 
   ctx.fillStyle = '#070b14';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -847,14 +927,14 @@ async function stitchFramesIntoStoryboard(
     const y = row * cellHeight;
 
     ctx.drawImage(img, x, y, cellWidth, cellHeight);
-    ctx.strokeStyle = 'rgba(34, 211, 238, 0.55)';
+    ctx.strokeStyle = 'rgba(34, 211, 238, 0.5)';
     ctx.lineWidth = 2;
     ctx.strokeRect(x + 1, y + 1, cellWidth - 2, cellHeight - 2);
 
     const badgeText = `#${idx + 1} ${ts}`;
-    ctx.font = 'bold 14px monospace';
+    ctx.font = 'bold 13px monospace';
     const textW = ctx.measureText(badgeText).width;
-    ctx.fillStyle = 'rgba(2, 6, 23, 0.84)';
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.85)';
     ctx.fillRect(x + 6, y + 6, textW + 14, 22);
     ctx.fillStyle = '#67e8f9';
     ctx.fillText(badgeText, x + 13, y + 21);
@@ -868,16 +948,17 @@ async function stitchFramesIntoStoryboard(
   };
 }
 
-function sanitizeClientAnalysisOutput(
+function sanitizeSegmentOutput(
   rawParsed: any,
   allowedMissions: Array<{ code: string; maxScore: number; validScores?: number[] }>,
   hasGabarito: boolean,
   trainingRulesApplied: number,
-  informedCodes: string[]
-) {
+  informedCodes: string[],
+  dockConfig: MatDockConfig = DEFAULT_MAT_DOCK_CONFIG
+): SanitizedSegmentAnalysis {
   const missionMap = new Map(allowedMissions.map((m) => [m.code.toUpperCase(), m]));
   const rawList = Array.isArray(rawParsed?.missionsDetected) ? rawParsed.missionsDetected : [];
-  const deduped = new Map<string, any>();
+  const deduped = new Map<string, SanitizedMissionDetection>();
 
   for (const item of rawList) {
     const code = String(item?.missionCode || '').trim().toUpperCase();
@@ -889,20 +970,34 @@ function sanitizeClientAnalysisOutput(
 
     const meta = missionMap.get(code)!;
     let clampedScore = Math.max(0, Math.min(meta.maxScore || 40, Math.round(rawScore)));
-    if (
-      Array.isArray(meta.validScores) &&
-      meta.validScores.length > 0 &&
-      !meta.validScores.includes(clampedScore)
-    ) {
+    if (Array.isArray(meta.validScores) && meta.validScores.length > 0 && !meta.validScores.includes(clampedScore)) {
       clampedScore = meta.validScores.reduce((prev, curr) =>
         Math.abs(curr - clampedScore) < Math.abs(prev - clampedScore) ? curr : prev
       );
     }
 
-    const confidence = Math.max(
-      0,
-      Math.min(100, Math.round(Number(item?.confidence) || (hasGabarito ? 75 : 55)))
+    const evidenceDescription =
+      String(item?.evidenceDescription || '').trim() || 'Estado identificado na análise visual.';
+    const checked = applyRulebookConsistencyChecks(
+      {
+        missionCode: code,
+        estimatedScore: clampedScore,
+        evidenceDescription,
+        needsVerification: Boolean(item?.needsVerification),
+        verificationQuestion: item?.verificationQuestion ? String(item.verificationQuestion) : undefined,
+        ruleReference: item?.ruleReference ? String(item.ruleReference) : undefined,
+      },
+      dockConfig
     );
+
+    clampedScore = Math.max(0, Math.min(meta.maxScore || 40, checked.estimatedScore));
+    if (Array.isArray(meta.validScores) && meta.validScores.length > 0 && !meta.validScores.includes(clampedScore)) {
+      clampedScore = meta.validScores.reduce((prev, curr) =>
+        Math.abs(curr - clampedScore) < Math.abs(prev - clampedScore) ? curr : prev
+      );
+    }
+
+    const confidence = Math.max(0, Math.min(100, Math.round(Number(item?.confidence) || (hasGabarito ? 78 : 60))));
 
     let status: 'completed' | 'partial' | 'failed' | 'not_attempted' = 'failed';
     if (clampedScore <= 0) {
@@ -913,14 +1008,16 @@ function sanitizeClientAnalysisOutput(
       status = 'partial';
     }
 
-    const candidate = {
+    const candidate: SanitizedMissionDetection = {
       missionCode: code,
       status,
       estimatedScore: clampedScore,
       timestampEstimate: item?.timestampEstimate ? String(item.timestampEstimate) : undefined,
-      evidenceDescription:
-        String(item?.evidenceDescription || '').trim() || 'Estado identificado na análise visual.',
+      evidenceDescription,
       confidence,
+      needsVerification: checked.needsVerification,
+      verificationQuestion: checked.verificationQuestion,
+      ruleReference: checked.ruleReference,
     };
 
     const prev = deduped.get(code);
@@ -929,26 +1026,15 @@ function sanitizeClientAnalysisOutput(
     }
   }
 
-  const sanitizedMissions = Array.from(deduped.values()).sort((a, b) =>
-    a.missionCode.localeCompare(b.missionCode)
-  );
-  const computedTotalScore = sanitizedMissions.reduce(
-    (sum, m) => sum + (Number(m.estimatedScore) || 0),
-    0
-  );
-  const totalTimeSeconds = Math.max(
-    0,
-    Math.min(300, Math.round(Number(rawParsed?.totalTimeSeconds) || 0))
-  );
+  const sanitizedMissions = Array.from(deduped.values()).sort((a, b) => a.missionCode.localeCompare(b.missionCode));
+  const computedTotalScore = sanitizedMissions.reduce((sum, m) => sum + (Number(m.estimatedScore) || 0), 0);
+  const totalTimeSeconds = Math.max(0, Math.min(300, Math.round(Number(rawParsed?.totalTimeSeconds) || 0)));
 
   return {
     estimatedTotalScore: computedTotalScore,
     totalTimeFormatted: String(rawParsed?.totalTimeFormatted || '00:00'),
     totalTimeSeconds,
-    overallConfidence: Math.max(
-      0,
-      Math.min(100, Math.round(Number(rawParsed?.overallConfidence) || (hasGabarito ? 78 : 58)))
-    ),
+    overallConfidence: Math.max(0, Math.min(100, Math.round(Number(rawParsed?.overallConfidence) || (hasGabarito ? 78 : 60)))),
     summary: String(rawParsed?.summary || 'Análise concluída.'),
     trajectoryNotes: String(rawParsed?.trajectoryNotes || ''),
     mechanismNotes: String(rawParsed?.mechanismNotes || ''),
@@ -957,121 +1043,102 @@ function sanitizeClientAnalysisOutput(
     trainingRulesApplied,
     gabaritoWarning: hasGabarito
       ? undefined
-      : 'Análise feita sem fotos de gabarito (apenas com o Livro de Regras BIOGLOW). Confira e corrija qualquer erro antes de salvar.',
+      : 'Análise feita pelo Livro de Regras BIOGLOW (sem fotos de gabarito). Confira antes de salvar.',
   };
 }
 
-function mergeClientPartAnalyses(
-  partResults: Array<{ startSec: number; endSec: number; sanitized: any }>,
-  totalDurationSec: number,
-  hasGabarito: boolean,
-  trainingRulesApplied: number
-) {
-  const mergedMap = new Map<string, any>();
+// ============================================================================
+// Persistent Resumable Checkpoints (Survives Key Swaps & Reloads!)
+// ============================================================================
 
-  partResults.forEach(({ startSec, endSec, sanitized }, idx) => {
-    const tag = `[Parte ${idx + 1}: ${formatSecShort(startSec)}–${formatSecShort(endSec)}]`;
-    const list = Array.isArray(sanitized?.missionsDetected) ? sanitized.missionsDetected : [];
+const CHECKPOINT_STORAGE_KEY = 'francodroid_video_checkpoint_v3';
 
-    for (const m of list) {
-      const code = String(m.missionCode || '').toUpperCase();
-      if (!code) continue;
-
-      const candidate = {
-        ...m,
-        timestampEstimate: m.timestampEstimate ? `${tag} ${m.timestampEstimate}` : tag,
-      };
-
-      const prev = mergedMap.get(code);
-      if (!prev) {
-        mergedMap.set(code, candidate);
-      } else {
-        const prevScore = Number(prev.estimatedScore) || 0;
-        const currScore = Number(candidate.estimatedScore) || 0;
-        if (
-          currScore > prevScore ||
-          (currScore === prevScore && Number(candidate.confidence || 0) >= Number(prev.confidence || 0))
-        ) {
-          const combinedEvidence =
-            prev.evidenceDescription && candidate.evidenceDescription !== prev.evidenceDescription
-              ? `${candidate.evidenceDescription} (${prev.timestampEstimate}: ${prev.evidenceDescription})`
-              : candidate.evidenceDescription;
-          mergedMap.set(code, {
-            ...candidate,
-            evidenceDescription: combinedEvidence.slice(0, 450),
-          });
-        }
-      }
-    }
-  });
-
-  const mergedMissions = Array.from(mergedMap.values()).sort((a, b) =>
-    a.missionCode.localeCompare(b.missionCode)
-  );
-  const totalScore = mergedMissions.reduce((s, m) => s + (Number(m.estimatedScore) || 0), 0);
-  const avgConf =
-    partResults.length > 0
-      ? Math.round(
-          partResults.reduce((s, p) => s + (Number(p.sanitized?.overallConfidence) || 70), 0) /
-            partResults.length
-        )
-      : 70;
-  const finalSec = totalDurationSec > 0 ? Math.round(totalDurationSec) : 0;
-
-  return {
-    estimatedTotalScore: totalScore,
-    totalTimeFormatted: formatSecShort(finalSec),
-    totalTimeSeconds: finalSec,
-    overallConfidence: avgConf,
-    summary: `Análise consolidada em ${partResults.length} partes (modo navegador) — ${partResults
-      .map((p, i) => `Parte ${i + 1}: ${p.sanitized?.summary || 'analisada'}`)
-      .join(' | ')}`.slice(0, 1200),
-    trajectoryNotes: partResults
-      .map((p) => p.sanitized?.trajectoryNotes)
-      .filter(Boolean)
-      .join(' ')
-      .slice(0, 600),
-    mechanismNotes: partResults
-      .map((p) => p.sanitized?.mechanismNotes)
-      .filter(Boolean)
-      .join(' ')
-      .slice(0, 600),
-    missionsDetected: mergedMissions,
-    usedGabarito: hasGabarito,
-    trainingRulesApplied,
-    partsAnalyzed: partResults.length,
-    gabaritoWarning: hasGabarito
-      ? undefined
-      : 'Análise feita sem fotos de gabarito (apenas com o Livro de Regras BIOGLOW). Confira e corrija qualquer erro antes de salvar.',
-  };
-}
-
-interface CachedCompletedSegment {
+interface PersistedSegmentResult {
   index: number;
   startSec: number;
   endSec: number;
   successfulModel: string;
-  sanitized: any;
+  sanitized: SanitizedSegmentAnalysis;
 }
 
-const segmentCheckpointStore = new Map<
-  string,
-  { totalParts: number; segments: Map<number, CachedCompletedSegment> }
->();
-const frameCacheStore = new Map<string, Array<{ timestampSec: number; base64Data: string }>>();
+interface PersistedCheckpointRecord {
+  key: string;
+  totalParts: number;
+  updatedAt: number;
+  segments: PersistedSegmentResult[];
+}
 
-export function buildVideoCheckpointBaseKey(file: File, informedMissions: string[]): string {
+const memoryCheckpoints = new Map<string, PersistedCheckpointRecord>();
+const memoryFrameCache = new Map<string, Array<{ timestampSec: number; base64Data: string }>>();
+
+function readCheckpointMapFromStorage(): Record<string, PersistedCheckpointRecord> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(CHECKPOINT_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeCheckpointToStorage(record: PersistedCheckpointRecord): void {
+  memoryCheckpoints.set(record.key, record);
+  if (typeof window === 'undefined') return;
+  try {
+    const all = readCheckpointMapFromStorage();
+    all[record.key] = record;
+    // Keep only 5 most recent incomplete checkpoints so localStorage stays tiny
+    const sorted = Object.values(all)
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      .slice(0, 5);
+    const trimmed: Record<string, PersistedCheckpointRecord> = {};
+    for (const r of sorted) trimmed[r.key] = r;
+    localStorage.setItem(CHECKPOINT_STORAGE_KEY, JSON.stringify(trimmed));
+  } catch {
+    // ignore storage quota
+  }
+}
+
+function deleteCheckpointFromStorage(key: string): void {
+  memoryCheckpoints.delete(key);
+  if (typeof window === 'undefined') return;
+  try {
+    const all = readCheckpointMapFromStorage();
+    if (all[key]) {
+      delete all[key];
+      localStorage.setItem(CHECKPOINT_STORAGE_KEY, JSON.stringify(all));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function buildVideoCheckpointBaseKey(
+  file: File,
+  informedMissions: string[],
+  captureMode: CaptureAnalysisMode = 'robot_action',
+  trimStartSec = 0,
+  trimEndSec = 0,
+  dockConfig: MatDockConfig = DEFAULT_MAT_DOCK_CONFIG
+): string {
   const cleaned = informedMissions
     .map((c) => c.trim().toUpperCase())
     .filter(Boolean)
     .sort()
     .join(',');
-  return `${file.name}|${file.size}|${file.lastModified}|${cleaned}`;
+  const dockTag = `d:${dockConfig.m13}-${dockConfig.m14}-${dockConfig.m15}`;
+  return `${file.name}|${file.size}|${file.lastModified}|${captureMode}|${Math.round(trimStartSec)}-${Math.round(trimEndSec)}|${dockTag}|${cleaned}`;
 }
 
 export function getVideoAnalysisCheckpoint(
   file: File | null | undefined,
-  informedMissions: string[]
+  informedMissions: string[],
+  captureMode: CaptureAnalysisMode = 'robot_action',
+  trimStartSec = 0,
+  trimEndSec = 0,
+  dockConfig: MatDockConfig = DEFAULT_MAT_DOCK_CONFIG
 ): {
   totalParts: number;
   completedCount: number;
@@ -1079,63 +1146,108 @@ export function getVideoAnalysisCheckpoint(
   completedIndices: number[];
 } | null {
   if (!file) return null;
-  const prefix = `${buildVideoCheckpointBaseKey(file, informedMissions)}|`;
-  for (const [key, entry] of segmentCheckpointStore.entries()) {
-    if (key.startsWith(prefix) && entry.segments.size > 0 && entry.segments.size < entry.totalParts) {
-      const completedIndices = Array.from(entry.segments.keys()).sort((a, b) => a - b);
+  const prefix = `${buildVideoCheckpointBaseKey(file, informedMissions, captureMode, trimStartSec, trimEndSec, dockConfig)}|`;
+
+  const candidates: PersistedCheckpointRecord[] = [
+    ...Array.from(memoryCheckpoints.values()),
+    ...Object.values(readCheckpointMapFromStorage()),
+  ];
+
+  for (const rec of candidates) {
+    if (rec?.key?.startsWith(prefix) && rec.segments.length > 0 && rec.segments.length < rec.totalParts) {
       return {
-        totalParts: entry.totalParts,
-        completedCount: completedIndices.length,
-        remainingCount: Math.max(0, entry.totalParts - completedIndices.length),
-        completedIndices,
+        totalParts: rec.totalParts,
+        completedCount: rec.segments.length,
+        remainingCount: Math.max(0, rec.totalParts - rec.segments.length),
+        completedIndices: rec.segments.map((s) => s.index).sort((a, b) => a - b),
       };
     }
   }
   return null;
 }
 
-export function clearVideoAnalysisCheckpoint(
-  file: File | null | undefined,
-  informedMissions?: string[]
-): void {
+export function clearVideoAnalysisCheckpoint(file: File | null | undefined): void {
   if (!file) return;
-  const prefix = informedMissions
-    ? `${buildVideoCheckpointBaseKey(file, informedMissions)}|`
-    : `${file.name}|${file.size}|${file.lastModified}|`;
-  for (const key of Array.from(segmentCheckpointStore.keys())) {
-    if (key.startsWith(prefix)) segmentCheckpointStore.delete(key);
+  const filePrefix = `${file.name}|${file.size}|${file.lastModified}|`;
+  for (const k of Array.from(memoryCheckpoints.keys())) {
+    if (k.startsWith(filePrefix)) memoryCheckpoints.delete(k);
   }
+  if (typeof window === 'undefined') return;
+  try {
+    const all = readCheckpointMapFromStorage();
+    let changed = false;
+    for (const k of Object.keys(all)) {
+      if (k.startsWith(filePrefix)) {
+        delete all[k];
+        changed = true;
+      }
+    }
+    if (changed) {
+      localStorage.setItem(CHECKPOINT_STORAGE_KEY, JSON.stringify(all));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export interface AnalysisTelemetry {
+  activeSlotId?: 1 | 2 | 3;
+  activeProvider?: AiSlotProvider;
+  activeModel?: string;
+  currentPart?: number;
+  totalParts?: number;
+  completedParts?: number;
 }
 
 export async function analyzeMediaClientSide(params: {
   mediaFile: File;
   isVideo: boolean;
   videoDuration: number;
+  trimStartSec?: number;
+  trimEndSec?: number;
+  captureMode: CaptureAnalysisMode;
   informedMissions: string[];
   references: Record<string, FolderMissionReference>;
   trainingExamples: AiTrainingExample[];
-  splitMode: 'auto' | 'parts' | 'single';
-  apiKey: string;
-  groqApiKey?: string;
-  openRouterApiKey?: string;
-  providerPref?: AiProviderPref;
-  preferredGeminiModel?: string;
-  forceKeyframes?: boolean;
+  rulebook?: RulebookKnowledge;
+  dockConfig?: MatDockConfig;
+  slotsOverride?: AiKeySlot[];
   resetCheckpoint?: boolean;
   signal?: AbortSignal;
-  onProgress: (percent: number, message: string) => void;
+  onProgress: (percent: number, message: string, telemetry?: AnalysisTelemetry) => void;
 }) {
   const {
     mediaFile,
     isVideo,
+    captureMode,
     informedMissions,
     references,
     trainingExamples,
-    splitMode,
-    apiKey,
     signal,
     onProgress,
   } = params;
+  const effectiveRulebook = params.rulebook || DEFAULT_BIOGLOW_RULEBOOK;
+  const effectiveDockConfig = params.dockConfig || DEFAULT_MAT_DOCK_CONFIG;
+
+  const health = await getServerHealthStatus();
+  const userSlots = (params.slotsOverride || getActiveVaultSlots()).filter((s) => Boolean(s.apiKey.trim()));
+  const builtInServerSlot: AiKeySlot = {
+    id: 1,
+    label: 'Servidor Gemini',
+    apiKey: SERVER_GEMINI_KEY_TOKEN,
+    provider: 'gemini',
+    autoDetected: true,
+    preferredModel: 'auto',
+  };
+
+  let activeSlots: AiKeySlot[] = userSlots;
+  if (activeSlots.length === 0) {
+    if (health.geminiConfigured) {
+      activeSlots = [builtInServerSlot];
+    } else {
+      throw new Error('Adicione pelo menos 1 chave de IA na aba "Chaves de IA" antes de analisar.');
+    }
+  }
 
   const cleanedInformed = informedMissions.map((c) => c.trim().toUpperCase()).filter(Boolean);
   const activeMissions =
@@ -1144,33 +1256,39 @@ export async function analyzeMediaClientSide(params: {
       : BIOGLOW_OFFICIAL_MISSIONS;
   const allowedCodesList = activeMissions.map((m) => m.code.toUpperCase());
 
-  // Build concise gabarito reference parts
-  const refImages: Array<{ missionCode: string; tierLabel: string; points: number; base64: string }> = [];
+  // Gabarito visual references: prioritize 1 highest-score/completa reference per mission across M01..M15
+  const refImagesByMission: Array<{ missionCode: string; tierLabel: string; points: number; base64: string }> = [];
+  const extraRefImages: Array<{ missionCode: string; tierLabel: string; points: number; base64: string }> = [];
   for (const code of Object.keys(references).sort()) {
     if (!allowedCodesList.includes(code)) continue;
     const item = references[code];
-    if (item?.pointTiers) {
-      for (const tier of Object.values(item.pointTiers)) {
-        const sample = tier.files.find((f) => Boolean(f.base64));
-        if (sample?.base64) {
-          refImages.push({
-            missionCode: code,
-            tierLabel: tier.label,
-            points: tier.points,
-            base64: sample.base64,
-          });
-        }
+    if (!item?.pointTiers) continue;
+    const tiersSorted = Object.values(item.pointTiers).sort((a, b) => (Number(b.points) || 0) - (Number(a.points) || 0));
+    let addedPrimary = false;
+    for (const tier of tiersSorted) {
+      const sample = tier.files.find((f) => Boolean(f.base64));
+      if (!sample?.base64) continue;
+      const entry = {
+        missionCode: code,
+        tierLabel: tier.label,
+        points: tier.points,
+        base64: sample.base64,
+      };
+      if (!addedPrimary && (Number(tier.points) || 0) > 0) {
+        refImagesByMission.push(entry);
+        addedPrimary = true;
+      } else {
+        extraRefImages.push(entry);
       }
     }
   }
 
-  const refCap = cleanedInformed.length > 0 ? 8 : 5;
-  const relevantRefImages = refImages.slice(0, refCap);
+  const refLimit = cleanedInformed.length > 0 ? 10 : 12;
+  const relevantRefImages = [...refImagesByMission, ...extraRefImages].slice(0, refLimit);
   const hasGabarito = relevantRefImages.length > 0;
-
   const referenceParts: any[] = [];
   if (hasGabarito) {
-    referenceParts.push({ text: 'FOTOS DO GABARITO DA EQUIPE (compare o estado final):' });
+    referenceParts.push({ text: 'FOTOS DE GABARITO DA EQUIPE (compare o estado final de cada missão):' });
     for (const refImg of relevantRefImages) {
       let refMime = 'image/jpeg';
       let refData = refImg.base64;
@@ -1186,10 +1304,10 @@ export async function analyzeMediaClientSide(params: {
     }
   }
 
-  // Training feedback rules
+  // Training corrections learned by the team
   const relevantTraining = trainingExamples
     .filter((t) => t.missionCode === 'GERAL' || allowedCodesList.includes(t.missionCode.toUpperCase()))
-    .slice(0, 12);
+    .slice(0, 10);
   const trainingParts: any[] = [];
   let trainingPromptSection = '';
 
@@ -1200,7 +1318,7 @@ export async function analyzeMediaClientSide(params: {
           t.userExplanation ? ` | Regra: ${t.userExplanation}` : ''
         }`
     );
-    trainingPromptSection = `\n*** APRENDIZADO DA EQUIPE (OBRIGATÓRIO) ***:\n${lines.join('\n')}\n`;
+    trainingPromptSection = `\nREGRAS APRENDIDAS PELA EQUIPE (OBRIGATÓRIO):\n${lines.join('\n')}\n`;
     const snapEx = relevantTraining.find((t) => Boolean(t.snapshotBase64));
     if (snapEx?.snapshotBase64) {
       const sp = snapEx.snapshotBase64.split(';base64,');
@@ -1213,19 +1331,27 @@ export async function analyzeMediaClientSide(params: {
     }
   }
 
+  const modeInstruction =
+    captureMode === 'final_mat'
+      ? `MODO RESULTADO FINAL DO TAPETE:
+Você está vendo o estado FINAL da mesa após o round terminar.
+Varra todas as 5 regiões do tapete (Esquerda, Topo-Esquerda, Centro, Direita e Bases Intercambiáveis) e liste TODAS as missões concluídas ou parciais visíveis na mesa agora.`
+      : `MODO ROBÔ EM AÇÃO (COMPARAÇÃO ANTES vs DEPOIS + CRONOLOGIA):
+Você recebeu o QUADRO INICIAL (antes), o PAINEL CRONOLÓGICO (#1..#N) e o QUADRO FINAL (depois) em alta nitidez.
+Compare atentamente o que mudou na mesa entre o QUADRO INICIAL e o QUADRO FINAL e observe onde o robô passou/atuou!
+IMPORTANTE: Um round costuma executar 4 a 8 missões! NÃO pare nas 2 primeiras missões — faça uma varredura completa das 5 áreas da mesa:
+1. ESQUERDA / TOPO-ESQUERDA: M02 (sementes soltas do pendúnculo), M03 (bandeira da rocha abaixada), M04 (folhas removidas sem derrubar o grilo verde), M05 (raiz estendida).
+2. CENTRO / INFERIOR: M01 (drone fora do tapete / marcador vermelho LiDAR), M08 (trepadeira encostada no tapete), M09 (plataforma bege elevada / armadilha / semente solta).
+3. DIREITA / TOPO-DIREITA: M06 (formiga no ninho + fragmentos), M07 (micélio estendido), M11 (tampa abaixada tocando tapete), M12 (bengala erguida / tirante).
+4. BASES INTERCAMBIÁVEIS (mina/cidade/fazenda): M13 (espécie-chave + árvores içadas), M14 (sementes na estação de replantio), M15 (cobertura/claraboia/escotilha).
+Nunca inclua M10 automaticamente a menos que o operador peça ou o robô interaja especificamente com ela.`;
+
   const scopeInstruction =
     cleanedInformed.length > 0
-      ? `O OPERADOR INFORMOU APENAS: [${cleanedInformed.join(', ')}]. Avalie EXCLUSIVAMENTE estas missões.`
-      : `MODO AUTOMÁTICO ANTI-ALUCINAÇÃO:
-1. Todos os 15 modelos LEGO ficam no tapete. Modelo parado ao fundo NÃO conta!
-2. SÓ inclua em "missionsDetected" se o robô REALMENTE tocou/alterou aquele modelo no vídeo.
-3. NUNCA inclua M10 automaticamente.`;
+      ? `ESCOPO INFORMADO PELO OPERADOR: Avalie EXCLUSIVAMENTE [${cleanedInformed.join(', ')}].`
+      : `ESCOPO AUTOMÁTICO: detecte TODAS as missões alteradas ou executadas entre M01 e M15 (sem omitir missões visíveis).`;
 
-  const gabaritoNote = hasGabarito
-    ? `GABARITO ATIVO (${relevantRefImages.length} fotos anexadas): compare estado final com as fotos.`
-    : `SEM GABARITO: avalie pelo guia abaixo sem dar bônus sem evidência visível.`;
-
-  const compactMissionsGuide = activeMissions
+  const compactGuide = activeMissions
     .map(
       (m) =>
         `${m.code} (${m.name}, válidos:[${(m.validScores || [0, m.maxScore]).join(',')}]): ${
@@ -1234,643 +1360,379 @@ export async function analyzeMediaClientSide(params: {
     )
     .join('\n');
 
-  const buildPrompt = (segmentNote = '') => `
-Árbitro FLL (Temporada BIOGLOW).
-${segmentNote ? `TRECHO: ${segmentNote}\n` : ''}${scopeInstruction}
-${gabaritoNote}
-${trainingPromptSection}
-REGRAS DAS MISSÕES:
-${compactMissionsGuide}
-
-DETALHES CRÍTICOS:
-- M01: Drone fora do tapete = 20 pts; + peça vermelha LiDAR dentro da caixinha = 30 pts.
-- M02: Haste verde curva centro-esquerda (NÃO confundir com M08 trepadeira). 1=10, 2=20, 3=30 pts.
-`;
-
-  const savedCfg = getSavedProviderConfig();
-  const effectiveGeminiKey = (apiKey || savedCfg.geminiKey || '').trim();
-  const effectiveGroqKey = (params.groqApiKey ?? savedCfg.groqKey ?? '').trim();
-  const effectiveOpenRouterKey = (params.openRouterApiKey ?? savedCfg.openRouterKey ?? '').trim();
-  const effectiveProviderPref: AiProviderPref = params.providerPref || savedCfg.providerPref || 'auto';
-  const effectivePreferredGemini =
-    params.preferredGeminiModel && params.preferredGeminiModel !== 'auto'
-      ? params.preferredGeminiModel
-      : savedCfg.preferredGeminiModel !== 'auto'
-      ? savedCfg.preferredGeminiModel
-      : '';
-
-  const aiClient = effectiveGeminiKey ? new GoogleGenAI({ apiKey: effectiveGeminiKey }) : null;
-  const discoveredModels = effectiveGeminiKey
-    ? await discoverFlashModelsDirect(effectiveGeminiKey)
-    : [];
+  const rulebookRefereeSection = buildRulebookRefereePromptSection(
+    effectiveRulebook,
+    effectiveDockConfig,
+    allowedCodesList
+  );
 
   const JSON_SCHEMA_HINT = `
-RESPONDA ESTRITAMENTE COM UM ÚNICO OBJETO JSON VÁLIDO (sem markdown, sem comentários) seguindo exatamente esta estrutura:
+RESPONDA ESTRITAMENTE COM UM ÚNICO OBJETO JSON VÁLIDO (sem markdown) neste formato:
 {
   "estimatedTotalScore": number,
   "totalTimeFormatted": "MM:SS",
   "totalTimeSeconds": number,
   "overallConfidence": number (0 a 100),
   "summary": "resumo curto em português",
-  "trajectoryNotes": "observações de trajetória",
-  "mechanismNotes": "observações de mecanismos",
+  "trajectoryNotes": "observações rápidas",
+  "mechanismNotes": "observações rápidas",
   "missionsDetected": [
     {
       "missionCode": "M01",
-      "status": "Completa" | "Parcial" | "Incompleta",
+      "status": "completed" | "partial" | "failed",
       "estimatedScore": number,
       "timestampEstimate": "00:12",
-      "evidenceDescription": "o que foi visto no quadro/vídeo",
-      "confidence": number (0 a 100)
+      "evidenceDescription": "evidência objetiva vista",
+      "confidence": number (0 a 100),
+      "needsVerification": boolean,
+      "verificationQuestion": "pergunta curta se needsVerification=true",
+      "ruleReference": "regra BIOGLOW aplicada"
     }
   ]
 }`;
 
-  // Track per-run cooldowns & last working provider/model so rate-limited models aren't hammered again
-  const modelCooldownUntil = new Map<string, number>();
-  let stickyThirdPartyRoute: { provider: 'groq' | 'openrouter'; model: string } | null = null;
+  const buildPrompt = (segmentNote = '') => `
+Árbitro oficial FIRST LEGO League (Temporada BIOGLOW).
+${segmentNote ? `TRECHO ANALISADO: ${segmentNote}\n` : ''}${modeInstruction}
+${scopeInstruction}
+${hasGabarito ? `GABARITO ATIVO (${relevantRefImages.length} fotos anexadas): compare com as fotos.` : 'Avalie estritamente pelo Livro de Regras oficial abaixo.'}
+${trainingPromptSection}
+${rulebookRefereeSection}
+VALORES VÁLIDOS DE PONTUAÇÃO:
+${compactGuide}
+`;
 
-  const isModelCooledDown = (key: string) => (modelCooldownUntil.get(key) || 0) > Date.now();
-  const markModelCooldown = (key: string, err: any) => {
-    const msg = extractGeminiErrorText(err).toLowerCase();
-    const isQuotaOr429 =
-      msg.includes('429') || msg.includes('resource_exhausted') || msg.includes('quota') || msg.includes('rate limit');
+  // Discover available vision models for every configured key slot upfront (cached)
+  onProgress(8, `Preparando ${activeSlots.length} chave(s) de IA...`);
+  const modelsBySlotId: Record<number, string[]> = {};
+  await Promise.all(
+    activeSlots.map(async (slot) => {
+      if (slot.provider === 'gemini') {
+        modelsBySlotId[slot.id] = await discoverGeminiModelsForKey(slot.apiKey);
+      } else if (slot.provider === 'groq') {
+        modelsBySlotId[slot.id] = await discoverGroqVisionModels(slot.apiKey);
+      } else {
+        modelsBySlotId[slot.id] = await discoverOpenRouterVisionModels();
+      }
+    })
+  );
+
+  // Per-run cooldown + sticky working route across segments
+  const routeCooldownUntil = new Map<string, number>();
+  let stickyRouteKey: string | null = null;
+  const isCooledDown = (rk: string) => (routeCooldownUntil.get(rk) || 0) > Date.now();
+  const markRouteCooldown = (rk: string, err: unknown) => {
+    if (isAuthOrInvalidKeyError(err)) {
+      routeCooldownUntil.set(rk, Date.now() + 600_000);
+      return;
+    }
+    const msg = extractErrorText(err).toLowerCase();
     const isMissing = msg.includes('404') || msg.includes('not_found') || msg.includes('does not exist');
-    const ms = isMissing ? 180_000 : isQuotaOr429 ? 50_000 : 22_000;
-    modelCooldownUntil.set(key, Date.now() + ms);
+    const isQuota = msg.includes('429') || msg.includes('quota') || msg.includes('resource_exhausted');
+    const ms = isMissing ? 180_000 : isQuota ? 45_000 : 20_000;
+    routeCooldownUntil.set(rk, Date.now() + ms);
   };
 
-  const runOpenAiCompatibleVision = async (
-    provider: 'groq' | 'openrouter',
-    providerKey: string,
+  const executeGeminiCandidate = async (
+    candidate: RouteCandidate,
     mediaParts: any[],
     promptText: string,
-    progressPct: number,
-    stepLabel: string,
-    skipReferences = false
-  ): Promise<{ parsedData: any; successfulModel: string }> => {
+    skipReferences: boolean
+  ): Promise<any> => {
+    const isGemma = candidate.model.startsWith('gemma-');
+    const compactRefs = skipReferences ? [] : referenceParts;
+    const compactTrain = skipReferences ? [] : trainingParts;
+
+    const multimodalParts = [
+      ...compactRefs,
+      ...compactTrain,
+      { text: 'MÍDIA DO ROUND:' },
+      ...mediaParts,
+      {
+        text: isGemma
+          ? `Árbitro FLL BIOGLOW. Códigos permitidos: [${allowedCodesList.join(', ')}].\n${promptText}\n${JSON_SCHEMA_HINT}`
+          : promptText,
+      },
+    ];
+
+    const ctrl = new AbortController();
+    const abortRelay = () => ctrl.abort();
+    signal?.addEventListener('abort', abortRelay, { once: true });
+    const timer = window.setTimeout(() => ctrl.abort(), 60000);
+
+    try {
+      const useServerKey = !candidate.apiKey || candidate.apiKey === SERVER_GEMINI_KEY_TOKEN;
+      const res = await fetch('./api/ai/gemini/generate-part', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
+        body: JSON.stringify({
+          model: candidate.model,
+          useServerKey,
+          apiKey: useServerKey ? undefined : candidate.apiKey,
+          allowedCodesList,
+          parts: multimodalParts,
+        }),
+      });
+      window.clearTimeout(timer);
+      signal?.removeEventListener('abort', abortRelay);
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const errObj: any = new Error(data?.error || `HTTP ${res.status}`);
+        errObj.status = data?.code || res.status;
+        throw errObj;
+      }
+      return data?.parsedData ?? {};
+    } catch (err: any) {
+      window.clearTimeout(timer);
+      signal?.removeEventListener('abort', abortRelay);
+      if (signal?.aborted) throw new Error('ABORTED');
+      if (err?.name === 'AbortError') {
+        throw new Error(`Tempo limite (60s) no modelo ${candidate.model}`);
+      }
+      throw err;
+    }
+  };
+
+  const executeOpenAiCompatibleCandidate = async (
+    candidate: RouteCandidate,
+    mediaParts: any[],
+    promptText: string,
+    skipReferences: boolean
+  ): Promise<any> => {
     const endpoint =
-      provider === 'groq'
+      candidate.provider === 'groq'
         ? 'https://api.groq.com/openai/v1/chat/completions'
         : 'https://openrouter.ai/api/v1/chat/completions';
 
-    let modelsToTry: string[] = [];
-    if (provider === 'groq') {
-      const discoveredGroq = await discoverGroqVisionModels(providerKey);
-      modelsToTry = discoveredGroq.models;
-      if (modelsToTry.length === 0) {
-        throw new Error(
-          'Sua conta Groq atual não possui nenhum modelo com suporte a imagem/visão habilitado (os antigos Llama 4 Vision foram descontinuados pelo Groq). Use OpenRouter Free ou Gemini.'
-        );
-      }
-    } else {
-      modelsToTry = await discoverOpenRouterVisionModels();
-    }
-
-    // Prioritize sticky working third-party model & skip/deprioritize rate-limited ones
-    if (stickyThirdPartyRoute?.provider === provider) {
-      modelsToTry = [
-        stickyThirdPartyRoute.model,
-        ...modelsToTry.filter((m) => m !== stickyThirdPartyRoute!.model),
-      ];
-    }
-    modelsToTry.sort((a, b) => {
-      const ca = isModelCooledDown(`${provider}:${a}`) ? 1 : 0;
-      const cb = isModelCooledDown(`${provider}:${b}`) ? 1 : 0;
-      return ca - cb;
-    });
-
-    // Groq allows max ~3 images total per request; OpenRouter works best with <= 7 images total
-    const contentItems: any[] = [];
-    const maxTotalImages = provider === 'groq' ? 3 : 7;
-    const maxRefImagesForThirdParty = skipReferences ? 0 : provider === 'groq' ? 0 : 2;
-    let refImgsAdded = 0;
-
-    contentItems.push({
-      type: 'text',
-      text: `Você é um árbitro rigoroso da FLL (BIOGLOW). Códigos permitidos: [${allowedCodesList.join(', ')}].\n${JSON_SCHEMA_HINT}`,
-    });
+    const maxRefImgs = skipReferences ? 0 : candidate.provider === 'groq' ? 0 : 1;
+    let refAdded = 0;
+    const rawItems: any[] = [
+      {
+        type: 'text',
+        text: `Você é um árbitro rigoroso da FLL (BIOGLOW). Códigos permitidos: [${allowedCodesList.join(', ')}].\n${JSON_SCHEMA_HINT}`,
+      },
+    ];
 
     if (!skipReferences) {
       for (const p of [...referenceParts, ...trainingParts]) {
-        if (p?.text) {
-          contentItems.push({ type: 'text', text: p.text });
-        } else if (p?.inlineData?.data && refImgsAdded < maxRefImagesForThirdParty) {
-          refImgsAdded++;
-          contentItems.push({
+        if (p?.text && refAdded < maxRefImgs) {
+          rawItems.push({ type: 'text', text: p.text });
+        } else if (p?.inlineData?.data && refAdded < maxRefImgs) {
+          refAdded++;
+          rawItems.push({
             type: 'image_url',
-            image_url: {
-              url: `data:${p.inlineData.mimeType || 'image/jpeg'};base64,${p.inlineData.data}`,
-            },
+            image_url: { url: `data:${p.inlineData.mimeType || 'image/jpeg'};base64,${p.inlineData.data}` },
           });
         }
       }
     }
 
-    contentItems.push({ type: 'text', text: 'MÍDIA DO ROUND:' });
-    const remainingImageBudget = Math.max(1, maxTotalImages - refImgsAdded);
-    const imageMediaParts = mediaParts.filter((p) => p?.inlineData?.data);
-    const stepSample =
-      imageMediaParts.length > remainingImageBudget
-        ? imageMediaParts.length / remainingImageBudget
-        : 1;
-
-    if (imageMediaParts.length > remainingImageBudget) {
-      for (let k = 0; k < remainingImageBudget; k++) {
-        const idx = Math.min(imageMediaParts.length - 1, Math.floor(k * stepSample));
-        const imgP = imageMediaParts[idx];
-        contentItems.push({
+    rawItems.push({ type: 'text', text: 'MÍDIA DO ROUND:' });
+    const mediaImageCount = mediaParts.filter((p) => p?.inlineData?.data).length;
+    const effectiveMediaParts =
+      candidate.provider === 'groq' && mediaImageCount > 2
+        ? mediaParts.slice(-4) // keeps Storyboard (text+img) + Final HD frame (text+img) = max 2 images for Groq
+        : mediaParts;
+    for (const p of effectiveMediaParts) {
+      if (p?.text) rawItems.push({ type: 'text', text: p.text });
+      else if (p?.inlineData?.data) {
+        rawItems.push({
           type: 'image_url',
-          image_url: {
-            url: `data:${imgP.inlineData.mimeType || 'image/jpeg'};base64,${imgP.inlineData.data}`,
-          },
+          image_url: { url: `data:${p.inlineData.mimeType || 'image/jpeg'};base64,${p.inlineData.data}` },
         });
       }
-    } else {
-      for (const p of mediaParts) {
-        if (p?.text) {
-          contentItems.push({ type: 'text', text: p.text });
-        } else if (p?.inlineData?.data) {
-          contentItems.push({
-            type: 'image_url',
-            image_url: {
-              url: `data:${p.inlineData.mimeType || 'image/jpeg'};base64,${p.inlineData.data}`,
-            },
-          });
-        }
+    }
+    rawItems.push({ type: 'text', text: promptText });
+
+    const contentItems: any[] = [];
+    for (const item of rawItems) {
+      const prev = contentItems[contentItems.length - 1];
+      if (item.type === 'text' && prev?.type === 'text') {
+        prev.text = `${prev.text}\n${item.text}`;
+      } else {
+        contentItems.push(item);
       }
     }
 
-    contentItems.push({ type: 'text', text: promptText });
+    const ctrl = new AbortController();
+    const abortRelay = () => ctrl.abort();
+    signal?.addEventListener('abort', abortRelay, { once: true });
+    const timer = window.setTimeout(() => ctrl.abort(), 36000);
 
-    let lastThirdPartyErr: any = null;
-    for (let i = 0; i < modelsToTry.length; i++) {
-      if (signal?.aborted) throw new Error('ABORTED');
-      const modelId = modelsToTry[i];
-      onProgress(
-        Math.min(95, progressPct + i * 2),
-        `${stepLabel} via ${provider === 'groq' ? 'Groq' : 'OpenRouter'} (${modelId})...`
-      );
-
-      const ctrl = new AbortController();
-      const timer = window.setTimeout(() => ctrl.abort(), 45000);
-      try {
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${providerKey}`,
-        };
-        if (provider === 'openrouter') {
-          headers['HTTP-Referer'] = window.location.origin;
-          headers['X-Title'] = 'FrancoDroid FLL Analytics';
-        }
-
-        const res = await fetch(endpoint, {
-          method: 'POST',
-          headers,
-          signal: ctrl.signal,
-          body: JSON.stringify({
-            model: modelId,
-            messages: [{ role: 'user', content: contentItems }],
-            temperature: 0.1,
-            max_tokens: 1600,
-          }),
-        });
-        window.clearTimeout(timer);
-
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          throw new Error(data?.error?.message || `HTTP ${res.status}`);
-        }
-        const rawText = String(data?.choices?.[0]?.message?.content || '');
-        const parsedData = extractJsonObjectFromText(rawText);
-        stickyThirdPartyRoute = { provider, model: modelId };
-        return {
-          parsedData,
-          successfulModel: `${provider}:${modelId}`,
-        };
-      } catch (err: any) {
-        window.clearTimeout(timer);
-        lastThirdPartyErr = err;
-        markModelCooldown(`${provider}:${modelId}`, err);
-        if (stickyThirdPartyRoute?.provider === provider && stickyThirdPartyRoute.model === modelId) {
-          stickyThirdPartyRoute = null;
-        }
-        const msg = String(err?.message || '').toLowerCase();
-        if (msg.includes('401') || msg.includes('invalid api key') || msg.includes('unauthorized')) {
-          throw new Error(
-            `Chave ${provider === 'groq' ? 'Groq' : 'OpenRouter'} inválida. Confira na aba "Configurar IA".`
-          );
-        }
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${candidate.apiKey}`,
+      };
+      if (candidate.provider === 'openrouter') {
+        headers['HTTP-Referer'] = window.location.origin;
+        headers['X-Title'] = 'FrancoDroid FLL Analytics';
       }
-    }
 
-    throw new Error(
-      `Falha no provedor alternativo ${provider === 'groq' ? 'Groq' : 'OpenRouter'}: ${String(
-        lastThirdPartyErr?.message || 'servidor ocupado'
-      )}`
-    );
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        signal: ctrl.signal,
+        body: JSON.stringify({
+          model: candidate.model,
+          messages: [{ role: 'user', content: contentItems }],
+          temperature: 0.1,
+          max_tokens: 1200,
+        }),
+      });
+      window.clearTimeout(timer);
+      signal?.removeEventListener('abort', abortRelay);
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error?.message || `HTTP ${res.status}`);
+      }
+      const rawText = String(data?.choices?.[0]?.message?.content || '');
+      const parsed = extractJsonObjectFromText(rawText);
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.missionsDetected)) {
+        throw new Error(`Modelo ${candidate.model} retornou resposta incompleta sem missões.`);
+      }
+      return parsed;
+    } catch (err) {
+      window.clearTimeout(timer);
+      signal?.removeEventListener('abort', abortRelay);
+      throw err;
+    }
   };
 
-  const runGeminiDirect = async (
+  /**
+   * Walks the entire multi-key + multi-model failover queue for ONE segment or image.
+   * Immediately jumps to Backup Slot 2 or 3 if Slot 1 fails (503/429/timeout) without losing prior segments!
+   */
+  const executeWithZeroLossFailover = async (
     mediaParts: any[],
     promptText: string,
     progressPct: number,
-    stepLabel: string,
-    opts: {
-      isMultiPart?: boolean;
-      pinnedModel?: string;
-      hasImageFramesOnly?: boolean;
-      skipReferences?: boolean;
-    } = {}
-  ): Promise<{ parsedData: any; successfulModel: string }> => {
-    const canSendToThirdParty =
-      opts.hasImageFramesOnly ||
-      mediaParts.every((p) => !p?.inlineData?.mimeType?.startsWith('video/'));
-
-    if (effectiveProviderPref === 'groq' && effectiveGroqKey && canSendToThirdParty) {
-      return runOpenAiCompatibleVision(
-        'groq',
-        effectiveGroqKey,
-        mediaParts,
-        promptText,
-        progressPct,
-        stepLabel,
-        Boolean(opts.skipReferences)
-      );
-    }
-    if (effectiveProviderPref === 'openrouter' && effectiveOpenRouterKey && canSendToThirdParty) {
-      return runOpenAiCompatibleVision(
-        'openrouter',
-        effectiveOpenRouterKey,
-        mediaParts,
-        promptText,
-        progressPct,
-        stepLabel,
-        Boolean(opts.skipReferences)
-      );
-    }
-
-    if (!aiClient) {
-      if (effectiveGroqKey && canSendToThirdParty) {
-        return runOpenAiCompatibleVision(
-          'groq',
-          effectiveGroqKey,
-          mediaParts,
-          promptText,
-          progressPct,
-          stepLabel,
-          Boolean(opts.skipReferences)
-        );
-      }
-      if (effectiveOpenRouterKey && canSendToThirdParty) {
-        return runOpenAiCompatibleVision(
-          'openrouter',
-          effectiveOpenRouterKey,
-          mediaParts,
-          promptText,
-          progressPct,
-          stepLabel,
-          Boolean(opts.skipReferences)
-        );
-      }
-      throw new Error('Nenhuma chave de IA configurada. Adicione uma chave Gemini, Groq ou OpenRouter em "Configurar IA".');
-    }
-
-    // If Gemini hit limits on an earlier part and a third-party route already proved working, try it first!
-    if (
-      effectiveProviderPref === 'auto' &&
-      canSendToThirdParty &&
-      stickyThirdPartyRoute &&
-      !isModelCooledDown(`${stickyThirdPartyRoute.provider}:${stickyThirdPartyRoute.model}`)
-    ) {
-      const thirdKey =
-        stickyThirdPartyRoute.provider === 'groq' ? effectiveGroqKey : effectiveOpenRouterKey;
-      if (thirdKey) {
-        try {
-          return await runOpenAiCompatibleVision(
-            stickyThirdPartyRoute.provider,
-            thirdKey,
-            mediaParts,
-            promptText,
-            progressPct,
-            stepLabel,
-            Boolean(opts.skipReferences)
-          );
-        } catch {
-          // fall back to Gemini pool below
-        }
-      }
-    }
-
-    // For multi-part long videos without an explicit model choice, prioritize Lite / Gemma models (separate lower-503 capacity!)
-    const multiPartPreferredOrder = (name: string): number => {
-      if (name === 'gemini-3.1-flash-lite') return 0;
-      if (name === 'gemini-2.5-flash-lite') return 1;
-      if (name === 'gemma-3-27b-it') return 2;
-      if (name === 'gemini-3.8-flash') return 3;
-      if (name === 'gemma-3-12b-it') return 4;
-      if (name === 'gemini-3-flash' || name === 'gemini-3-flash-preview') return 5;
-      if (name === 'gemini-2.5-flash') return 6;
-      if (name === 'gemini-4-hydrogen') return 7;
-      return 10 + scoreModelRank(name);
-    };
-
-    const basePoolForRun =
-      (opts.isMultiPart || params.forceKeyframes) && !effectivePreferredGemini
-        ? [...discoveredModels].sort((a, b) => multiPartPreferredOrder(a) - multiPartPreferredOrder(b))
-        : discoveredModels;
-
-    const rawStartPool = opts.pinnedModel
-      ? [opts.pinnedModel, ...basePoolForRun.filter((m) => m !== opts.pinnedModel)]
-      : effectivePreferredGemini
-      ? [effectivePreferredGemini, ...basePoolForRun.filter((m) => m !== effectivePreferredGemini)]
-      : basePoolForRun;
-
-    // Push recently rate-limited / 503 models to the back so healthy models handle the remaining parts immediately
-    const startPool = [...rawStartPool].sort((a, b) => {
-      const ca = isModelCooledDown(a) ? 1 : 0;
-      const cb = isModelCooledDown(b) ? 1 : 0;
-      return ca - cb;
+    stepTitle: string,
+    telemetryBase: AnalysisTelemetry,
+    skipReferences = false
+  ): Promise<{ parsedData: any; candidate: RouteCandidate }> => {
+    const queue = buildFailoverRouteQueue({
+      slots: activeSlots,
+      modelsBySlotId,
+      stickyRouteKey,
+      isCooledDown,
     });
 
-    // Gemma text/vision models cannot parse raw MP4 inline video parts (only images)
-    const isVideoPayload = mediaParts.some((p) =>
-      String(p?.inlineData?.mimeType || '').startsWith('video/')
-    );
-    const filteredPool = isVideoPayload
-      ? startPool.filter((m) => !m.startsWith('gemma-'))
-      : startPool;
-    const baseModels = Array.from(new Set(filteredPool)).slice(0, 6);
+    if (queue.length === 0) {
+      throw new Error('Nenhum modelo de visão disponível nas chaves configuradas.');
+    }
 
-    // Keep reference photos compact during multi-part runs (max 2 imgs to respect free TPM) or omit in compact retry
-    const activeRefParts = opts.skipReferences
-      ? []
-      : opts.isMultiPart
-      ? (() => {
-          const compact: any[] = [];
-          let imgCount = 0;
-          for (const rp of referenceParts) {
-            if (rp?.inlineData?.data) {
-              if (imgCount >= 2) continue;
-              imgCount++;
-              compact.push(rp);
-            } else if (imgCount < 2) {
-              compact.push(rp);
-            }
-          }
-          return compact;
-        })()
-      : referenceParts;
+    let lastErr: unknown = null;
+    let sawTransient = false;
 
-    const activeTrainParts = opts.skipReferences ? [] : trainingParts;
-
-    const multimodalParts = [
-      ...activeRefParts,
-      ...activeTrainParts,
-      { text: 'MÍDIA DO ROUND:' },
-      ...mediaParts,
-      { text: promptText },
-    ];
-
-    const perModelTimeoutMs = opts.isMultiPart ? 35000 : 45000;
-    let lastErr: any = null;
-    let sawTransient503 = false;
-    const thirdPartyErrors: string[] = [];
-
-    const trySingleModel = async (modelCandidate: string, pct: number, label: string) => {
-      onProgress(Math.min(96, pct), label);
-      const isGemma = modelCandidate.startsWith('gemma-');
-
-      const buildCfg = (includeAdvanced: boolean) => {
-        if (isGemma) {
-          return { temperature: 0.1 };
+    for (let i = 0; i < queue.length; i++) {
+      if (signal?.aborted) throw new Error('ABORTED');
+      const cand = queue[i];
+      const provName = providerDisplayName(cand.provider);
+      const keyBadge =
+        cand.apiKey === SERVER_GEMINI_KEY_TOKEN ? 'Servidor Gemini' : `Chave ${cand.slotId} (${provName})`;
+      onProgress(
+        Math.min(95, progressPct + Math.min(8, i)),
+        `${stepTitle} · ${keyBadge} · ${cand.model}`,
+        {
+          ...telemetryBase,
+          activeSlotId: cand.slotId,
+          activeProvider: cand.provider,
+          activeModel: cand.model,
         }
-        const cfg: any = {
-          systemInstruction: `Você é um árbitro rigoroso da FLL (BIOGLOW). Retorne estritamente JSON válido. Nunca invente missões não executadas no vídeo. Códigos permitidos: [${allowedCodesList.join(', ')}].`,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              estimatedTotalScore: { type: Type.NUMBER },
-              totalTimeFormatted: { type: Type.STRING },
-              totalTimeSeconds: { type: Type.NUMBER },
-              overallConfidence: { type: Type.NUMBER },
-              summary: { type: Type.STRING },
-              trajectoryNotes: { type: Type.STRING },
-              mechanismNotes: { type: Type.STRING },
-              missionsDetected: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    missionCode: { type: Type.STRING },
-                    status: { type: Type.STRING },
-                    estimatedScore: { type: Type.NUMBER },
-                    timestampEstimate: { type: Type.STRING },
-                    evidenceDescription: { type: Type.STRING },
-                    confidence: { type: Type.NUMBER },
-                  },
-                  required: ['missionCode', 'status', 'estimatedScore', 'evidenceDescription'],
-                },
-              },
-            },
-            required: [
-              'estimatedTotalScore',
-              'totalTimeFormatted',
-              'totalTimeSeconds',
-              'overallConfidence',
-              'summary',
-              'trajectoryNotes',
-              'mechanismNotes',
-              'missionsDetected',
-            ],
-          },
-        };
-        if (includeAdvanced) {
-          const targetRes = opts.isMultiPart
-            ? MediaResolution.MEDIA_RESOLUTION_LOW
-            : MediaResolution.MEDIA_RESOLUTION_MEDIUM;
-          if (modelCandidate === 'gemini-4-hydrogen' || modelCandidate === 'gemini-3.8-flash') {
-            cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-            cfg.mediaResolution = targetRes;
-          } else if (modelCandidate === 'gemini-3.1-flash-lite') {
-            cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
-            cfg.mediaResolution = targetRes;
-          }
-        }
-        return cfg;
-      };
-
-      const partsForModel = isGemma
-        ? [
-            ...activeRefParts,
-            ...activeTrainParts,
-            { text: 'MÍDIA DO ROUND:' },
-            ...mediaParts,
-            {
-              text: `Você é um árbitro rigoroso da FLL (BIOGLOW). Códigos permitidos: [${allowedCodesList.join(', ')}].\n${promptText}\n${JSON_SCHEMA_HINT}`,
-            },
-          ]
-        : multimodalParts;
-
-      const timeoutPromise = new Promise((_, reject) =>
-        window.setTimeout(
-          () =>
-            reject(
-              new Error(
-                `Tempo limite (${Math.round(perModelTimeoutMs / 1000)}s) no modelo ${modelCandidate}`
-              )
-            ),
-          perModelTimeoutMs
-        )
       );
 
-      let response: any;
       try {
-        response = await Promise.race([
-          aiClient.models.generateContent({
-            model: modelCandidate,
-            contents: { parts: partsForModel },
-            config: buildCfg(true),
-          }),
-          timeoutPromise,
-        ]);
-      } catch (firstErr: any) {
-        const msg = String(firstErr?.message || '');
-        if (
-          !isGemma &&
-          (msg.includes('INVALID_ARGUMENT') ||
-            msg.includes('400') ||
-            msg.toLowerCase().includes('thinking') ||
-            msg.toLowerCase().includes('mediaresolution'))
-        ) {
-          response = await Promise.race([
-            aiClient.models.generateContent({
-              model: modelCandidate,
-              contents: { parts: partsForModel },
-              config: buildCfg(false),
-            }),
-            timeoutPromise,
-          ]);
-        } else {
-          throw firstErr;
+        const parsedData =
+          cand.provider === 'gemini'
+            ? await executeGeminiCandidate(cand, mediaParts, promptText, skipReferences)
+            : await executeOpenAiCompatibleCandidate(cand, mediaParts, promptText, skipReferences);
+
+        if (!parsedData || typeof parsedData !== 'object' || !Array.isArray(parsedData.missionsDetected)) {
+          throw new Error(`Resposta incompleta de ${cand.model} (sem lista de missões).`);
         }
-      }
 
-      const parsedData = extractJsonObjectFromText(response.text ?? '{}');
-      return { parsedData, successfulModel: modelCandidate };
-    };
+        // Do not accept an empty 0-mission result from a non-Gemini fast provider if a Gemini route hasn't checked yet
+        if (
+          cand.provider !== 'gemini' &&
+          parsedData.missionsDetected.length === 0 &&
+          queue.slice(i + 1).some((nextCand) => nextCand.provider === 'gemini' && !isCooledDown(nextCand.routeKey))
+        ) {
+          throw new Error(`${cand.model} retornou 0 missões — verificando com Google Gemini.`);
+        }
 
-    for (let i = 0; i < baseModels.length; i++) {
-      if (signal?.aborted) throw new Error('ABORTED');
-      const modelCandidate = baseModels[i];
-      try {
-        return await trySingleModel(
-          modelCandidate,
-          progressPct + i * 2,
-          `${stepLabel} (${modelCandidate})...`
-        );
+        stickyRouteKey = cand.routeKey;
+        return { parsedData, candidate: cand };
       } catch (err: any) {
+        if (signal?.aborted || String(err?.message || '') === 'ABORTED') throw new Error('ABORTED');
         lastErr = err;
-        markModelCooldown(modelCandidate, err);
-        const rawMsg = extractGeminiErrorText(err);
-        if (rawMsg.includes('API_KEY_INVALID') || rawMsg.includes('PERMISSION_DENIED')) break;
+        markRouteCooldown(cand.routeKey, err);
+        if (stickyRouteKey === cand.routeKey) stickyRouteKey = null;
 
         if (isTransientOverloadError(err)) {
-          sawTransient503 = true;
-          if (i < baseModels.length - 1) {
-            onProgress(
-              Math.min(95, progressPct + i * 2 + 1),
-              `Modelo ${modelCandidate} ocupado/limite — alternando para ${baseModels[i + 1]}...`
-            );
-            await new Promise((r) => window.setTimeout(r, 400));
-          }
+          sawTransient = true;
+        }
+        // Small breathing room only when switching between models/keys
+        if (i < queue.length - 1) {
+          await new Promise((r) => window.setTimeout(r, 250));
         }
       }
     }
 
-    // Try automatic fallback to OpenRouter / Groq if Gemini hit 503/429 and frame images are being analyzed
-    if (
-      sawTransient503 &&
-      effectiveProviderPref === 'auto' &&
-      canSendToThirdParty &&
-      !signal?.aborted
-    ) {
-      if (effectiveOpenRouterKey) {
-        try {
-          onProgress(
-            Math.min(95, progressPct + 4),
-            'Gemini ocupado (503) — alternando para OpenRouter Vision...'
-          );
-          return await runOpenAiCompatibleVision(
-            'openrouter',
-            effectiveOpenRouterKey,
-            mediaParts,
-            promptText,
-            progressPct + 4,
-            stepLabel,
-            Boolean(opts.skipReferences)
-          );
-        } catch (orErr: any) {
-          thirdPartyErrors.push(`OpenRouter: ${String(orErr?.message || 'falhou')}`);
-        }
-      }
-      if (effectiveGroqKey) {
-        try {
-          onProgress(Math.min(95, progressPct + 4), 'Alternando para Groq Vision...');
-          return await runOpenAiCompatibleVision(
-            'groq',
-            effectiveGroqKey,
-            mediaParts,
-            promptText,
-            progressPct + 4,
-            stepLabel,
-            Boolean(opts.skipReferences)
-          );
-        } catch (groqErr: any) {
-          thirdPartyErrors.push(`Groq: ${String(groqErr?.message || 'falhou')}`);
-        }
-      }
-    }
-
-    // One brief jittered backoff retry round if everything hit transient 503/high demand
-    if (sawTransient503 && !signal?.aborted && baseModels.length > 0) {
-      const retryQueue = [...baseModels]
-        .sort((a, b) => {
-          const score = (m: string) => (m.startsWith('gemma-') ? 0 : m.includes('lite') ? 1 : 2);
-          return score(a) - score(b);
-        })
-        .slice(0, 2);
-
-      onProgress(
-        Math.min(95, progressPct + 4),
-        'Servidores Gemini com pico temporário (503). Aguardando 2s para nova tentativa...'
-      );
+    // Brief retry pass across healthy/diverse slots if transient congestion happened
+    if (sawTransient && !signal?.aborted) {
+      const retrySlice = queue.slice(0, Math.min(3, queue.length));
+      onProgress(Math.min(95, progressPct + 4), 'Pico temporário nas APIs — tentando rota alternativa em 2s...', telemetryBase);
       await new Promise((r) => window.setTimeout(r, 2000));
-
-      for (let j = 0; j < retryQueue.length; j++) {
+      for (const cand of retrySlice) {
         if (signal?.aborted) throw new Error('ABORTED');
-        const retryModel = retryQueue[j];
         try {
-          return await trySingleModel(
-            retryModel,
-            progressPct + 6 + j,
-            `Tentando novamente (${retryModel})...`
-          );
-        } catch (retryErr: any) {
+          const parsedData =
+            cand.provider === 'gemini'
+              ? await executeGeminiCandidate(cand, mediaParts, promptText, true)
+              : await executeOpenAiCompatibleCandidate(cand, mediaParts, promptText, true);
+          stickyRouteKey = cand.routeKey;
+          return { parsedData, candidate: cand };
+        } catch (retryErr) {
           lastErr = retryErr;
-          if (j < retryQueue.length - 1 && isTransientOverloadError(retryErr)) {
-            await new Promise((r) => window.setTimeout(r, 900));
+        }
+      }
+
+      // If user slots hit transient 503/429 and server has GEMINI_API_KEY, rescue cleanly via server route
+      if (health.geminiConfigured && userSlots.length > 0 && !signal?.aborted) {
+        const serverModels = await discoverGeminiModelsForKey(SERVER_GEMINI_KEY_TOKEN);
+        for (const srvModel of serverModels.slice(0, 2)) {
+          if (signal?.aborted) throw new Error('ABORTED');
+          const srvCand: RouteCandidate = {
+            slotId: 3,
+            provider: 'gemini',
+            apiKey: SERVER_GEMINI_KEY_TOKEN,
+            model: srvModel,
+            routeKey: `server:gemini:${srvModel}`,
+          };
+          try {
+            onProgress(
+              Math.min(95, progressPct + 6),
+              `${stepTitle} · Resgate Servidor Gemini · ${srvModel}`,
+              {
+                ...telemetryBase,
+                activeProvider: 'gemini',
+                activeModel: srvModel,
+              }
+            );
+            const parsedData = await executeGeminiCandidate(srvCand, mediaParts, promptText, true);
+            return { parsedData, candidate: srvCand };
+          } catch (srvErr) {
+            lastErr = srvErr;
           }
         }
       }
     }
 
-    const baseFormatted = formatClientGeminiError(lastErr);
-    if (thirdPartyErrors.length > 0) {
-      throw new Error(`${baseFormatted} (${thirdPartyErrors.join(' | ')})`);
-    }
-    throw new Error(baseFormatted);
+    throw new Error(formatClientGeminiError(lastErr));
   };
 
   const allowedSanitizeList = activeMissions.map((m) => ({
@@ -1879,316 +1741,258 @@ RESPONDA ESTRITAMENTE COM UM ÚNICO OBJETO JSON VÁLIDO (sem markdown, sem comen
     validScores: m.validScores,
   }));
 
+  // 1. PHOTO / FINAL MAT SNAPSHOT PATH
   if (!isVideo) {
-    onProgress(35, 'Preparando foto da mesa...');
-    const b64 = await fileToBase64Raw(mediaFile);
-    const { parsedData, successfulModel } = await runGeminiDirect(
-      [{ inlineData: { mimeType: mediaFile.type || 'image/jpeg', data: b64 } }],
-      buildPrompt(),
-      55,
-      'Analisando foto com IA',
-      { hasImageFramesOnly: true }
+    onProgress(24, 'Otimizando foto da mesa...');
+    const compressedB64 = await compressPhotoForAnalysis(mediaFile, 1280, 0.84);
+    const { parsedData, candidate } = await executeWithZeroLossFailover(
+      [{ inlineData: { mimeType: 'image/jpeg', data: compressedB64 } }],
+      buildPrompt('Foto única do resultado final da mesa.'),
+      45,
+      'Analisando resultado final',
+      { currentPart: 1, totalParts: 1, completedParts: 0 }
+    );
+    const sanitized = sanitizeSegmentOutput(
+      parsedData,
+      allowedSanitizeList,
+      hasGabarito,
+      relevantTraining.length,
+      cleanedInformed,
+      effectiveDockConfig
     );
     return {
-      ...sanitizeClientAnalysisOutput(
-        parsedData,
-        allowedSanitizeList,
-        hasGabarito,
-        relevantTraining.length,
-        cleanedInformed
-      ),
-      modelUsed: successfulModel,
+      ...sanitized,
+      modelUsed:
+        candidate.apiKey === SERVER_GEMINI_KEY_TOKEN
+          ? `Servidor Gemini (${candidate.model})`
+          : `Chave ${candidate.slotId} (${candidate.provider}:${candidate.model})`,
+      totalExpectedParts: 1,
+      completedPartsCount: 1,
+      pendingPartsCount: 0,
+      resumedPartsCount: 0,
     };
   }
 
-  // Video mode (browser canvas keyframes + direct fallback)
-  onProgress(22, 'Verificando duração do vídeo no navegador...');
-  const probedDur =
-    params.videoDuration > 0 ? params.videoDuration : await probeBrowserVideoDuration(mediaFile);
-  const effectiveDuration = Math.max(2, probedDur || 30);
-  const fileMb = mediaFile.size / (1024 * 1024);
+  // 2. VIDEO PATH (Optimized Storyboard Segmentation + Cross-Key Lossless Checkpoints)
+  onProgress(16, 'Lendo duração e trecho selecionado...');
+  const probedDur = params.videoDuration > 0 ? params.videoDuration : await probeBrowserVideoDuration(mediaFile);
+  const totalDur = Math.max(2, probedDur || 30);
+  const trimStart = Math.max(0, Math.min(params.trimStartSec ?? 0, totalDur - 1));
+  const trimEnd =
+    params.trimEndSec !== undefined && params.trimEndSec > trimStart
+      ? Math.min(totalDur, params.trimEndSec)
+      : totalDur;
 
-  const usingThirdPartyDirect =
-    effectiveProviderPref === 'groq' ||
-    effectiveProviderPref === 'openrouter' ||
-    (!effectiveGeminiKey && (Boolean(effectiveGroqKey) || Boolean(effectiveOpenRouterKey)));
+  const segments = computeVideoSegments({
+    totalDurationSec: totalDur,
+    trimStartSec: trimStart,
+    trimEndSec: trimEnd,
+    captureMode,
+  });
 
-  const shouldUseParts =
-    Boolean(params.forceKeyframes) ||
-    usingThirdPartyDirect ||
-    splitMode === 'parts' ||
-    fileMb > 12 ||
-    effectiveDuration > 35;
+  const baseKey = buildVideoCheckpointBaseKey(
+    mediaFile,
+    cleanedInformed,
+    captureMode,
+    trimStart,
+    trimEnd,
+    effectiveDockConfig
+  );
+  const checkpointKey = `${baseKey}|${segments.length}`;
 
-  if (!shouldUseParts && fileMb <= 12) {
-    try {
-      onProgress(40, 'Preparando vídeo direto para IA...');
-      const b64 = await fileToBase64Raw(mediaFile);
-      const { parsedData, successfulModel } = await runGeminiDirect(
-        [{ inlineData: { mimeType: mediaFile.type || 'video/mp4', data: b64 } }],
-        buildPrompt(),
-        60,
-        'Analisando vídeo com IA'
-      );
-      return {
-        ...sanitizeClientAnalysisOutput(
-          parsedData,
-          allowedSanitizeList,
-          hasGabarito,
-          relevantTraining.length,
-          cleanedInformed
-        ),
-        modelUsed: successfulModel,
-      };
-    } catch (directErr: any) {
-      if (String(directErr?.message || '') === 'ABORTED') throw directErr;
-      // On 503/high demand for raw MP4 upload, fall through automatically to lightweight JPEG keyframes!
-      if (!isTransientOverloadError(directErr)) {
-        throw directErr;
-      }
-      onProgress(
-        35,
-        'Envio MP4 congestionado (503). Extraindo quadros leves anti-503 automaticamente...'
-      );
+  if (params.resetCheckpoint) {
+    deleteCheckpointFromStorage(checkpointKey);
+  }
+
+  const storedAll = readCheckpointMapFromStorage();
+  const existingRecord = memoryCheckpoints.get(checkpointKey) || storedAll[checkpointKey];
+  const completedMap = new Map<number, PersistedSegmentResult>();
+  if (existingRecord && existingRecord.totalParts === segments.length) {
+    for (const seg of existingRecord.segments) {
+      completedMap.set(seg.index, seg);
     }
   }
 
-  // Single-shot Timeline Storyboard Grid for <= 75s videos (or explicit "single" mode up to 2m30s!)
-  // Uses ONE crisp 3x3 (9 frames) or 4x3 (12 frames) grid JPEG -> 1 API call instead of 3, works on EVERY provider!
-  // For 76s–160s (2 min to 2m30s FLL rounds), splits into 2 parts (each 1 storyboard JPEG); >160s splits into 3 parts.
-  const maxParts = 3;
-  const partCount =
-    splitMode === 'single'
-      ? 1
-      : splitMode === 'parts'
-      ? Math.min(maxParts, Math.max(2, Math.ceil(effectiveDuration / 80)))
-      : effectiveDuration <= 75
-      ? 1
-      : Math.min(maxParts, Math.max(2, Math.ceil(effectiveDuration / 80)));
-  const segLen = effectiveDuration / partCount;
-  const segments: Array<{ index: number; startSec: number; endSec: number }> = [];
-  for (let i = 0; i < partCount; i++) {
-    const startSec = Math.max(0, i * segLen - (i > 0 ? 1.5 : 0));
-    const endSec = Math.min(effectiveDuration, (i + 1) * segLen);
-    segments.push({ index: i, startSec, endSec });
-  }
+  const partResults: Array<{ startSec: number; endSec: number; successfulModel?: string; sanitized: SanitizedSegmentAnalysis }> = [];
+  const failedSegments: string[] = [];
+  let lastSegErr: unknown = null;
+  let resumedCount = 0;
+  let lastUsedLabel = '';
 
-  const checkpointKey = `${buildVideoCheckpointBaseKey(mediaFile, cleanedInformed)}|${partCount}`;
-  if (params.resetCheckpoint) {
-    segmentCheckpointStore.delete(checkpointKey);
-  }
-  const existingCheckpoint = segmentCheckpointStore.get(checkpointKey);
-  const checkpointMap =
-    existingCheckpoint && existingCheckpoint.totalParts === partCount
-      ? existingCheckpoint.segments
-      : new Map<number, CachedCompletedSegment>();
-  segmentCheckpointStore.set(checkpointKey, {
-    totalParts: partCount,
-    segments: checkpointMap,
-  });
+  const saveProgressCheckpoint = () => {
+    const rec: PersistedCheckpointRecord = {
+      key: checkpointKey,
+      totalParts: segments.length,
+      updatedAt: Date.now(),
+      segments: Array.from(completedMap.values()).sort((a, b) => a.index - b.index),
+    };
+    writeCheckpointToStorage(rec);
+  };
 
-  const partResults: Array<{ startSec: number; endSec: number; sanitized: any }> = [];
-  let pinnedModel = '';
-  let partialWarning = '';
+  for (let i = 0; i < segments.length; i++) {
+    if (signal?.aborted) throw new Error('ABORTED');
+    const seg = segments[i];
 
-  const runSegment = async (
-    seg: { index: number; startSec: number; endSec: number },
-    modelPin?: string,
-    compactRetry = false
-  ) => {
-    const label = `${formatSecShort(seg.startSec)}–${formatSecShort(seg.endSec)}`;
-    const basePct = 28 + Math.round((seg.index / segments.length) * 62);
-    const frameKey = `${checkpointKey}|sb|${seg.index}|${compactRetry ? 'compact' : 'std'}`;
+    // Re-use already completed segment cleanly from checkpoint!
+    const cached = completedMap.get(seg.index);
+    if (cached) {
+      resumedCount++;
+      lastUsedLabel = cached.successfulModel || lastUsedLabel;
+      onProgress(
+        22 + Math.round(((i + 1) / segments.length) * 70),
+        `Parte ${i + 1}/${segments.length} já salva — pulando sem refazer...`,
+        {
+          currentPart: i + 1,
+          totalParts: segments.length,
+          completedParts: completedMap.size,
+        }
+      );
+      partResults.push({
+        startSec: cached.startSec,
+        endSec: cached.endSec,
+        successfulModel: cached.successfulModel,
+        sanitized: cached.sanitized,
+      });
+      continue;
+    }
 
-    let frames = frameCacheStore.get(frameKey);
-    const isSingleShot = segments.length === 1;
-    const isLongSingleShot = isSingleShot && effectiveDuration > 75;
-    const frameTargetCount = compactRetry ? 6 : isLongSingleShot ? 12 : isSingleShot ? 9 : 6;
-    const gridCols = !compactRetry && isLongSingleShot ? 4 : 3;
-    const cellW = compactRetry ? 320 : isLongSingleShot ? 320 : 384;
+    const label = `${formatTimeMMSS(seg.startSec)}–${formatTimeMMSS(seg.endSec)}`;
+    const basePct = 22 + Math.round((i / segments.length) * 68);
+    const isFinalMatVideo = captureMode === 'final_mat';
+    const isSingle = segments.length === 1;
 
+    const frameCount = isFinalMatVideo ? 6 : isSingle ? 12 : 9;
+    const cols = isSingle && !isFinalMatVideo ? 4 : 3;
+    const cellWidth = isFinalMatVideo ? 480 : 440;
+    const frameKey = `${checkpointKey}|hd3|${seg.index}|${frameCount}`;
+
+    let frames = memoryFrameCache.get(frameKey);
     if (!frames || frames.length === 0) {
       onProgress(
         basePct,
-        compactRetry
-          ? `Compactando painel ultra-leve (${label})...`
-          : isSingleShot
-          ? `Montando painel com ${frameTargetCount} quadros do vídeo (${label})...`
-          : `Montando painel Parte ${seg.index + 1}/${segments.length} (${label})...`
+        isSingle
+          ? `Extraindo ${frameCount} quadros HD (${label})...`
+          : `Extraindo Parte ${i + 1}/${segments.length} (${label})...`,
+        {
+          currentPart: i + 1,
+          totalParts: segments.length,
+          completedParts: completedMap.size,
+        }
       );
 
       frames = await extractVideoSegmentKeyframes(
         mediaFile,
         seg.startSec,
         seg.endSec,
-        frameTargetCount,
+        frameCount,
         signal,
-        compactRetry ? 320 : isLongSingleShot ? 340 : 420,
-        compactRetry ? 0.64 : isLongSingleShot ? 0.68 : 0.72
+        800,
+        0.8
       );
-      frameCacheStore.set(frameKey, frames);
+      memoryFrameCache.set(frameKey, frames);
     }
 
-    const storyboard = await stitchFramesIntoStoryboard(
-      frames,
-      gridCols,
-      cellW,
-      compactRetry ? 0.65 : isLongSingleShot ? 0.68 : 0.72
-    );
+    const storyboard = await stitchFramesIntoStoryboard(frames, cols, cellWidth, 0.8);
+    const firstFrame = frames[0];
+    const lastFrame = frames[frames.length - 1];
+    const frameParts: any[] = [];
 
-    const frameParts: any[] = [
-      {
-        text: `PAINEL CRONOLÓGICO DE ${frames.length} QUADROS EM ORDEM (${storyboard.timestamps.join(' -> ')}). Leia da esquerda para direita, de cima para baixo (#1 a #${frames.length}):`,
-      },
-      { inlineData: { mimeType: 'image/jpeg', data: storyboard.base64Data } },
-    ];
+    if (!isFinalMatVideo && firstFrame?.base64Data) {
+      frameParts.push({
+        text: `1) QUADRO INICIAL DO TRECHO (${formatTimeMMSS(firstFrame.timestampSec)}) — Estado ANTES do robô:`,
+      });
+      frameParts.push({ inlineData: { mimeType: 'image/jpeg', data: firstFrame.base64Data } });
+    }
+
+    frameParts.push({
+      text: `${isFinalMatVideo ? '1)' : '2)'} PAINEL CRONOLÓGICO DE ${frames.length} QUADROS (${storyboard.timestamps.join(' -> ')}):`,
+    });
+    frameParts.push({ inlineData: { mimeType: 'image/jpeg', data: storyboard.base64Data } });
+
+    if (lastFrame?.base64Data) {
+      frameParts.push({
+        text: `${isFinalMatVideo ? '2)' : '3)'} QUADRO FINAL EM ALTA DEFINIÇÃO (${formatTimeMMSS(lastFrame.timestampSec)}) — Inspecione TODAS as missões na mesa neste estado final:`,
+      });
+      frameParts.push({ inlineData: { mimeType: 'image/jpeg', data: lastFrame.base64Data } });
+    }
 
     const promptText = buildPrompt(
-      isSingleShot
-        ? `Vídeo completo (${formatSecShort(effectiveDuration)}) em painel cronológico #1..#${frames.length}. Identifique missões alteradas ao longo da sequência.`
-        : `Parte ${seg.index + 1}/${segments.length} (${label} de ${formatSecShort(effectiveDuration)}) em painel cronológico.`
+      isFinalMatVideo
+        ? `Quadros finais do round (${label}). Foque exclusivamente no estado final das missões na mesa.`
+        : isSingle
+        ? `Trecho completo (${label}). Compare QUADRO INICIAL vs PAINEL CRONOLÓGICO #1..#${frames.length} vs QUADRO FINAL.`
+        : `Parte ${i + 1}/${segments.length} (${label}). Liste TODAS as missões alteradas ou concluídas neste trecho.`
     );
 
-    const { parsedData, successfulModel } = await runGeminiDirect(
-      frameParts,
-      promptText,
-      basePct + 6,
-      isSingleShot
-        ? `Analisando vídeo (${formatSecShort(effectiveDuration)})`
-        : `Analisando Parte ${seg.index + 1}/${segments.length} (${label})`,
-      {
-        isMultiPart: true,
-        pinnedModel: modelPin,
-        hasImageFramesOnly: true,
-        skipReferences: compactRetry,
-      }
-    );
+    try {
+      const { parsedData, candidate } = await executeWithZeroLossFailover(
+        frameParts,
+        promptText,
+        basePct + 4,
+        isSingle ? `Analisando (${label})` : `Parte ${i + 1}/${segments.length} (${label})`,
+        {
+          currentPart: i + 1,
+          totalParts: segments.length,
+          completedParts: completedMap.size,
+        },
+        false
+      );
 
-    return {
-      startSec: seg.startSec,
-      endSec: seg.endSec,
-      successfulModel,
-      sanitized: sanitizeClientAnalysisOutput(
+      const sanitized = sanitizeSegmentOutput(
         parsedData,
         allowedSanitizeList,
         hasGabarito,
         relevantTraining.length,
-        cleanedInformed
-      ),
-    };
-  };
-
-  // Run segments SEQUENTIALLY, skipping any parts already completed in checkpoint!
-  const failedSegments: string[] = [];
-  let lastSegErr: any = null;
-  let resumedCount = 0;
-
-  for (let i = 0; i < segments.length; i++) {
-    if (signal?.aborted) throw new Error('ABORTED');
-    const seg = segments[i];
-
-    const savedSeg = checkpointMap.get(seg.index);
-    if (savedSeg) {
-      resumedCount++;
-      if (!pinnedModel && savedSeg.successfulModel) {
-        pinnedModel = savedSeg.successfulModel;
-      }
-      onProgress(
-        28 + Math.round(((seg.index + 1) / segments.length) * 62),
-        `Parte ${seg.index + 1}/${segments.length} reaproveitada do checkpoint (${savedSeg.successfulModel})...`
+        cleanedInformed,
+        effectiveDockConfig
       );
-      partResults.push({
-        startSec: savedSeg.startSec,
-        endSec: savedSeg.endSec,
-        sanitized: savedSeg.sanitized,
-      });
-      continue;
-    }
+      const usedLabel =
+        candidate.apiKey === SERVER_GEMINI_KEY_TOKEN
+          ? `Servidor Gemini (${candidate.model})`
+          : `Chave ${candidate.slotId} (${candidate.provider}:${candidate.model})`;
+      lastUsedLabel = usedLabel;
 
-    if (partResults.length > resumedCount) {
-      await new Promise((r) => window.setTimeout(r, 750));
-      if (signal?.aborted) throw new Error('ABORTED');
-    }
-
-    const isHealthyGeminiPin =
-      pinnedModel && !pinnedModel.includes(':') && !isModelCooledDown(pinnedModel);
-
-    try {
-      const resSeg = await runSegment(seg, isHealthyGeminiPin ? pinnedModel : undefined, false);
-      if (resSeg.successfulModel && !resSeg.successfulModel.includes(':')) {
-        pinnedModel = resSeg.successfulModel;
-      } else if (!pinnedModel) {
-        pinnedModel = resSeg.successfulModel;
-      }
-      checkpointMap.set(seg.index, {
+      completedMap.set(seg.index, {
         index: seg.index,
-        startSec: resSeg.startSec,
-        endSec: resSeg.endSec,
-        successfulModel: resSeg.successfulModel,
-        sanitized: resSeg.sanitized,
+        startSec: seg.startSec,
+        endSec: seg.endSec,
+        successfulModel: usedLabel,
+        sanitized,
       });
+      saveProgressCheckpoint();
+
       partResults.push({
-        startSec: resSeg.startSec,
-        endSec: resSeg.endSec,
-        sanitized: resSeg.sanitized,
+        startSec: seg.startSec,
+        endSec: seg.endSec,
+        successfulModel: usedLabel,
+        sanitized,
       });
     } catch (segErr: any) {
-      if (String(segErr?.message || '') === 'ABORTED' || signal?.aborted) throw segErr;
-      if (isTransientOverloadError(segErr)) {
-        try {
-          await new Promise((r) => window.setTimeout(r, 1400));
-          const retrySeg = await runSegment(seg, undefined, true);
-          pinnedModel = pinnedModel || retrySeg.successfulModel;
-          checkpointMap.set(seg.index, {
-            index: seg.index,
-            startSec: retrySeg.startSec,
-            endSec: retrySeg.endSec,
-            successfulModel: retrySeg.successfulModel,
-            sanitized: retrySeg.sanitized,
-          });
-          partResults.push({
-            startSec: retrySeg.startSec,
-            endSec: retrySeg.endSec,
-            sanitized: retrySeg.sanitized,
-          });
-          continue;
-        } catch (retryErr: any) {
-          if (String(retryErr?.message || '') === 'ABORTED' || signal?.aborted) throw retryErr;
-          lastSegErr = retryErr;
-        }
-      } else {
-        lastSegErr = segErr;
-      }
+      if (signal?.aborted || String(segErr?.message || '') === 'ABORTED') throw new Error('ABORTED');
+      lastSegErr = segErr;
       failedSegments.push(`Parte ${i + 1}`);
     }
   }
 
   if (partResults.length === 0) {
-    throw lastSegErr || new Error('Nenhuma parte do vídeo pôde ser analisada (erro 503 / servidor ocupado).');
+    throw lastSegErr instanceof Error ? lastSegErr : new Error(formatClientGeminiError(lastSegErr));
   }
 
-  // Clear checkpoint once ALL parts succeeded; preserve partial checkpoint if any part failed so user can resume!
   if (failedSegments.length === 0) {
-    segmentCheckpointStore.delete(checkpointKey);
-  } else {
-    partialWarning = `Partes concluídas: ${partResults.length}/${segments.length} (${failedSegments.join(', ')} pendentes: ${formatClientGeminiError(lastSegErr)}). As partes já concluídas ficaram salvas — clique em "Continuar Partes Restantes" ou troque de IA para terminar sem refazer do zero!`;
+    deleteCheckpointFromStorage(checkpointKey);
   }
 
-  const merged = mergeClientPartAnalyses(
-    partResults,
-    effectiveDuration,
-    hasGabarito,
-    relevantTraining.length
-  );
-  if (partialWarning) {
-    merged.gabaritoWarning = merged.gabaritoWarning
-      ? `${partialWarning} · ${merged.gabaritoWarning}`
-      : partialWarning;
+  const windowSpan = Math.max(2, Math.round(trimEnd - trimStart));
+  const merged = mergeSegmentAnalyses(partResults, windowSpan, hasGabarito, relevantTraining.length);
+
+  if (failedSegments.length > 0) {
+    const partialMsg = `${partResults.length}/${segments.length} partes concluídas (${failedSegments.join(', ')} pendentes: ${formatClientGeminiError(lastSegErr)}). As partes prontas foram salvas — troque ou adicione uma chave reserva e clique em "Continuar Partes Restantes" sem perder nada!`;
+    merged.gabaritoWarning = merged.gabaritoWarning ? `${partialMsg} · ${merged.gabaritoWarning}` : partialMsg;
   }
 
   return {
     ...merged,
-    modelUsed: pinnedModel || 'multi-part-keyframes',
+    modelUsed: lastUsedLabel || 'multi-key-storyboard',
     totalExpectedParts: segments.length,
     completedPartsCount: partResults.length,
     pendingPartsCount: failedSegments.length,

@@ -75,6 +75,35 @@ export interface RobotSettings {
   googleSheetsWebhook?: string;
 }
 
+export type DockLocation = 'auto' | 'mina' | 'cidade' | 'fazenda';
+
+export interface MatDockConfig {
+  m13: DockLocation;
+  m14: DockLocation;
+  m15: DockLocation;
+}
+
+export interface RulebookMissionRule {
+  code: string;
+  name: string;
+  zone: string;
+  initialState: string;
+  scoringRules: string;
+  commonTraps: string;
+  hasEquipmentConstraint: boolean;
+  interchangeableDock?: boolean;
+}
+
+export interface RulebookKnowledge {
+  source: 'built_in' | 'built_in_plus_pdf';
+  pdfFileName?: string;
+  updatedAt: string;
+  generalRules: string[];
+  interchangeableDockRules: string[];
+  missions: Record<string, RulebookMissionRule>;
+  pdfSummaryNotes?: string;
+}
+
 export interface AiMissionEvidence {
   missionId?: string;
   missionCode: string;
@@ -84,6 +113,9 @@ export interface AiMissionEvidence {
   evidenceDescription: string;
   timestampEstimate?: string;
   mechanismObservations?: string;
+  needsVerification?: boolean;
+  verificationQuestion?: string;
+  ruleReference?: string;
 }
 
 export interface AiAnalysisResult {

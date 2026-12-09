@@ -12,6 +12,8 @@ import { fileURLToPath } from 'url';
 import 'dotenv/config';
 import { parseFolderRelativePath } from './src/utils/folderParser.ts';
 import { BIOGLOW_OFFICIAL_MISSIONS } from './src/data/bioglowMissions.ts';
+import { DEFAULT_BIOGLOW_RULEBOOK } from './src/data/bioglowRulebook.ts';
+import type { RulebookKnowledge } from './src/types/fll.ts';
 import { TEAM_DRIVE_GABARITO_URL } from './src/data/teamConfig.ts';
 
 const execFileAsync = promisify(execFile);
@@ -28,6 +30,7 @@ const dataDir = path.join(__dirname, 'data');
 const trainingFilePath = path.join(dataDir, 'ai-training-feedback.json');
 const roundsFilePath = path.join(dataDir, 'rounds-history.json');
 const gabaritoFilePath = path.join(dataDir, 'gabarito-references.json');
+const rulebookFilePath = path.join(dataDir, 'rulebook-knowledge.json');
 fs.mkdirSync(dataDir, { recursive: true });
 
 interface StoredTrainingExample {
@@ -323,6 +326,240 @@ app.delete('/api/ai/training/:id', (req: Request, res: Response) => {
   const updated = existing.filter((e) => e.id !== id);
   writeJsonAtomic(trainingFilePath, updated);
   res.json({ success: true, totalCount: updated.length, examples: updated });
+});
+
+// ==================== FLL BIOGLOW RULEBOOK KNOWLEDGE & PDF TRAINING ====================
+
+function cloneDefaultRulebook(): RulebookKnowledge {
+  return JSON.parse(JSON.stringify(DEFAULT_BIOGLOW_RULEBOOK));
+}
+
+function readRulebookKnowledge(): RulebookKnowledge {
+  const base = cloneDefaultRulebook();
+  try {
+    if (!fs.existsSync(rulebookFilePath)) return base;
+    const raw = fs.readFileSync(rulebookFilePath, 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return base;
+    const mergedMissions = { ...base.missions };
+    if (parsed.missions && typeof parsed.missions === 'object') {
+      for (const code of Object.keys(parsed.missions)) {
+        const up = code.trim().toUpperCase();
+        if (mergedMissions[up] && parsed.missions[code]) {
+          mergedMissions[up] = { ...mergedMissions[up], ...parsed.missions[code], code: up };
+        }
+      }
+    }
+    return {
+      source: parsed.source === 'built_in_plus_pdf' ? 'built_in_plus_pdf' : 'built_in',
+      pdfFileName: typeof parsed.pdfFileName === 'string' ? parsed.pdfFileName : undefined,
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : base.updatedAt,
+      generalRules:
+        Array.isArray(parsed.generalRules) && parsed.generalRules.length > 0
+          ? parsed.generalRules.map(String).slice(0, 20)
+          : base.generalRules,
+      interchangeableDockRules:
+        Array.isArray(parsed.interchangeableDockRules) && parsed.interchangeableDockRules.length > 0
+          ? parsed.interchangeableDockRules.map(String).slice(0, 10)
+          : base.interchangeableDockRules,
+      missions: mergedMissions,
+      pdfSummaryNotes: typeof parsed.pdfSummaryNotes === 'string' ? parsed.pdfSummaryNotes : undefined,
+    };
+  } catch {
+    return base;
+  }
+}
+
+app.get('/api/rulebook', (_req: Request, res: Response) => {
+  res.json({ knowledge: readRulebookKnowledge() });
+});
+
+app.post('/api/rulebook/reset', (_req: Request, res: Response) => {
+  const fresh = cloneDefaultRulebook();
+  writeJsonAtomic(rulebookFilePath, fresh);
+  res.json({ success: true, knowledge: fresh });
+});
+
+app.post('/api/rulebook/pdf', upload.single('file'), async (req: Request, res: Response): Promise<void> => {
+  const uploadedFile = (req as any).file as Express.Multer.File | undefined;
+  try {
+    if (!uploadedFile) {
+      res.status(400).json({ error: 'Envie um arquivo PDF oficial do Livro de Regras.' });
+      return;
+    }
+
+    const cleanName = path.basename(String(uploadedFile.originalname || 'livro-regras.pdf')).slice(0, 120);
+    const mime = String(uploadedFile.mimetype || '').toLowerCase();
+    if (!cleanName.toLowerCase().endsWith('.pdf') && !mime.includes('pdf')) {
+      res.status(400).json({ error: 'Formato inválido. Apenas arquivos PDF (.pdf) são aceitos.' });
+      return;
+    }
+
+    if (uploadedFile.size <= 0 || uploadedFile.size > 20 * 1024 * 1024) {
+      res.status(400).json({ error: 'O PDF deve ter entre 1 KB e 20 MB.' });
+      return;
+    }
+
+    const fileBuffer = await fs.promises.readFile(uploadedFile.path);
+    const headerSlice = fileBuffer.subarray(0, 1024).toString('latin1');
+    if (!headerSlice.includes('%PDF-')) {
+      res.status(400).json({ error: 'O arquivo enviado não possui assinatura válida de PDF.' });
+      return;
+    }
+
+    const resolvedKey = resolveGeminiKeyFromRequest(true, req.body?.apiKey);
+    if (!resolvedKey) {
+      res.status(503).json({ error: 'Nenhuma chave Gemini configurada para ler o PDF oficial.' });
+      return;
+    }
+
+    const aiClient = createServerGeminiClient(resolvedKey);
+    const pdfBase64 = fileBuffer.toString('base64');
+    const candidateModels = ['gemini-4-hydrogen', 'gemini-3.5-flash', 'gemini-3.1-flash-lite'];
+
+    const extractionPrompt = `Você é o Árbitro Chefe oficial da FIRST LEGO League Challenge (Temporada BIOGLOW).
+Leia INTEGRALMENTE este PDF oficial do Livro de Regras do Robot Game / Updates e extraia em português um manual técnico rigoroso para treinar uma IA de visão computacional a pontuar rounds com ZERO ERROS.
+
+Foque especialmente em:
+1. Regras gerais do tapete, estado inicial dos modelos, início/home, restrições de equipamento ("No Equipment"), critério exato de "tocando o tapete" vs "dentro/contido", M10 e Benefício da Dúvida.
+2. Regras completas das Bases Intercambiáveis (M13, M14, M15) e o critério exato do Bônus Ambiental da M15 para Mina, Cidade e Fazenda.
+3. Para cada missão (M01 a M15) presente no documento: estado inicial exato, condições exatas de pontuação, valores válidos, pegadinhas comuns e se possui restrição de equipamento.`;
+
+    let extractedRaw: any = null;
+    let usedModel = '';
+    let lastErr: any = null;
+
+    for (const modelName of candidateModels) {
+      try {
+        const timeoutPromise = new Promise((_, reject) =>
+          setTimeout(() => reject(new Error(`Tempo limite ao ler PDF com ${modelName}`)), 45000)
+        );
+        const resp: any = await Promise.race([
+          aiClient.models.generateContent({
+            model: modelName,
+            contents: {
+              parts: [
+                { inlineData: { mimeType: 'application/pdf', data: pdfBase64 } },
+                { text: extractionPrompt },
+              ],
+            },
+            config: {
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  generalRules: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                  },
+                  interchangeableDockRules: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                  },
+                  pdfSummaryNotes: { type: Type.STRING },
+                  missionUpdates: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        code: { type: Type.STRING },
+                        initialState: { type: Type.STRING },
+                        scoringRules: { type: Type.STRING },
+                        commonTraps: { type: Type.STRING },
+                        hasEquipmentConstraint: { type: Type.BOOLEAN },
+                      },
+                      required: ['code', 'initialState', 'scoringRules', 'commonTraps'],
+                    },
+                  },
+                },
+                required: ['generalRules', 'missionUpdates'],
+              },
+            },
+          }),
+          timeoutPromise,
+        ]);
+
+        const txt = String(resp?.text || '').trim();
+        if (!txt) throw new Error(`Modelo ${modelName} retornou resposta vazia ao ler PDF.`);
+        extractedRaw = extractJsonObjectSafe(txt);
+        usedModel = modelName;
+        break;
+      } catch (err: any) {
+        lastErr = err;
+      }
+    }
+
+    if (!extractedRaw) {
+      throw lastErr || new Error('Não foi possível extrair as regras deste PDF no momento.');
+    }
+
+    const knowledge = cloneDefaultRulebook();
+    knowledge.source = 'built_in_plus_pdf';
+    knowledge.pdfFileName = cleanName;
+    knowledge.updatedAt = new Date().toISOString();
+
+    if (Array.isArray(extractedRaw.generalRules) && extractedRaw.generalRules.length > 0) {
+      const pdfGeneral = extractedRaw.generalRules
+        .map((s: any) => String(s || '').trim())
+        .filter(Boolean)
+        .slice(0, 12);
+      if (pdfGeneral.length > 0) {
+        knowledge.generalRules = Array.from(new Set([...pdfGeneral, ...knowledge.generalRules])).slice(0, 16);
+      }
+    }
+
+    if (Array.isArray(extractedRaw.interchangeableDockRules) && extractedRaw.interchangeableDockRules.length > 0) {
+      const pdfDocks = extractedRaw.interchangeableDockRules
+        .map((s: any) => String(s || '').trim())
+        .filter(Boolean)
+        .slice(0, 6);
+      if (pdfDocks.length > 0) {
+        knowledge.interchangeableDockRules = Array.from(
+          new Set([...pdfDocks, ...knowledge.interchangeableDockRules])
+        ).slice(0, 8);
+      }
+    }
+
+    if (extractedRaw.pdfSummaryNotes) {
+      knowledge.pdfSummaryNotes = String(extractedRaw.pdfSummaryNotes).trim().slice(0, 1500);
+    }
+
+    let updatedMissionCount = 0;
+    const rawMissions = Array.isArray(extractedRaw.missionUpdates) ? extractedRaw.missionUpdates : [];
+    for (const item of rawMissions) {
+      const codeMatch = String(item?.code || '').toUpperCase().match(/M\d{2}/);
+      if (!codeMatch) continue;
+      const code = codeMatch[0];
+      const baseMission = knowledge.missions[code];
+      if (!baseMission) continue;
+      knowledge.missions[code] = {
+        ...baseMission,
+        initialState: String(item.initialState || baseMission.initialState).trim().slice(0, 600),
+        scoringRules: String(item.scoringRules || baseMission.scoringRules).trim().slice(0, 900),
+        commonTraps: String(item.commonTraps || baseMission.commonTraps).trim().slice(0, 600),
+        hasEquipmentConstraint:
+          typeof item.hasEquipmentConstraint === 'boolean'
+            ? item.hasEquipmentConstraint
+            : baseMission.hasEquipmentConstraint,
+      };
+      updatedMissionCount++;
+    }
+
+    writeJsonAtomic(rulebookFilePath, knowledge);
+    res.json({
+      success: true,
+      knowledge,
+      extractedMissionCount: updatedMissionCount,
+      extractedRulesCount: knowledge.generalRules.length,
+      modelUsed: usedModel,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Falha ao processar o PDF oficial do Livro de Regras.' });
+  } finally {
+    if (uploadedFile?.path) {
+      fs.promises.unlink(uploadedFile.path).catch(() => {});
+    }
+  }
 });
 
 // ==================== PUBLIC GOOGLE DRIVE GABARITO IMPORTER ====================
@@ -664,6 +901,27 @@ function hashApiKey(key: string): string {
   return crypto.createHash('sha256').update(key).digest('hex').slice(0, 16);
 }
 
+function createServerGeminiClient(apiKey: string): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function resolveGeminiKeyFromRequest(useServerKey: boolean, userApiKey?: unknown): string {
+  if (!useServerKey && typeof userApiKey === 'string') {
+    const trimmed = userApiKey.trim();
+    if (trimmed && trimmed !== '__SERVER__' && trimmed.length < 512) {
+      return trimmed;
+    }
+  }
+  return (process.env.GEMINI_API_KEY || '').trim();
+}
+
 const EXCLUDED_MODEL_KEYWORDS = [
   'embedding',
   'tts',
@@ -694,15 +952,17 @@ const EXCLUDED_MODEL_KEYWORDS = [
 
 const PREFERRED_MODEL_ORDER = [
   'gemini-4-hydrogen',
-  'gemini-3.8-flash',
-  'gemini-3.1-flash-lite',
   'gemini-3.5-flash',
-  'gemini-3-flash',
   'gemini-3.1-flash',
+  'gemini-3.1-flash-lite',
+  'gemini-3.1-flash-lite-preview',
   'gemini-2.5-flash',
+  'gemini-3-flash',
+  'gemini-3-flash-preview',
   'gemini-2.5-flash-lite',
   'gemma-3-27b-it',
   'gemma-3-12b-it',
+  'gemini-3.8-flash',
 ];
 
 function rankAndFilterGeminiModels(rawModels: any[]): string[] {
@@ -745,9 +1005,9 @@ function rankAndFilterGeminiModels(rawModels: any[]): string[] {
 
 const DEFAULT_SERVER_FALLBACK_MODELS = [
   'gemini-4-hydrogen',
-  'gemini-3.8-flash',
+  'gemini-3.5-flash',
   'gemini-3.1-flash-lite',
-  'gemini-3-flash',
+  'gemini-2.5-flash',
   'gemma-3-27b-it',
 ];
 
@@ -755,26 +1015,31 @@ async function discoverAvailableGeminiModels(apiKey: string): Promise<string[]> 
   const cacheKey = hashApiKey(apiKey);
   const cached = discoveredModelsCache.get(cacheKey);
   if (cached && Date.now() - cached.fetchedAt < 10 * 60 * 1000 && cached.models.length > 0) {
-    return cached.models.slice(0, 6);
+    return cached.models.slice(0, 7);
   }
 
   try {
-    const resp = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=${encodeURIComponent(
-        apiKey
-      )}`,
-      {
-        method: 'GET',
-        signal: AbortSignal.timeout(6000),
-      }
-    );
+    const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=100', {
+      method: 'GET',
+      headers: {
+        'x-goog-api-key': apiKey,
+        'User-Agent': 'aistudio-build',
+      },
+      signal: AbortSignal.timeout(6000),
+    });
     if (resp.ok) {
       const data: any = await resp.json().catch(() => ({}));
       const ranked = rankAndFilterGeminiModels(data?.models || []);
       if (ranked.length > 0) {
-        discoveredModelsCache.set(cacheKey, { models: ranked, fetchedAt: Date.now() });
-        console.log('[FrancoDroid AI] Modelos rápidos descobertos:', ranked.slice(0, 6));
-        return ranked.slice(0, 6);
+        const top = ranked.slice(0, 6);
+        const lite31 = ranked.find((m) => m.includes('3.1-flash-lite'));
+        if (lite31 && !top.includes(lite31)) top.push(lite31);
+        const gemma27 = ranked.find((m) => m.startsWith('gemma-3-27b'));
+        if (gemma27 && !top.includes(gemma27)) top.push(gemma27);
+        const finalList = Array.from(new Set(top)).slice(0, 8);
+        discoveredModelsCache.set(cacheKey, { models: finalList, fetchedAt: Date.now() });
+        console.log('[FrancoDroid AI] Modelos priorizados (precisão -> backup):', finalList);
+        return finalList;
       }
     }
   } catch (err: any) {
@@ -786,23 +1051,21 @@ async function discoverAvailableGeminiModels(apiKey: string): Promise<string[]> 
 
 app.post('/api/ai/validate-key', async (req: Request, res: Response): Promise<void> => {
   try {
-    const { apiKey } = req.body;
-    const keyToTest = (apiKey && String(apiKey).trim()) || '';
+    const useServerKey = Boolean(req.body?.useServerKey);
+    const keyToTest = resolveGeminiKeyFromRequest(useServerKey, req.body?.apiKey);
     if (!keyToTest) {
-      res.status(400).json({ valid: false, message: 'Nenhuma chave fornecida.' });
+      res.status(400).json({ valid: false, message: 'Nenhuma chave Gemini fornecida.' });
       return;
     }
 
-    // Fast metadata check (< 400ms, zero token cost) + pre-warms available models cache
-    const checkRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=${encodeURIComponent(
-        keyToTest
-      )}`,
-      {
-        method: 'GET',
-        signal: AbortSignal.timeout(6000),
-      }
-    );
+    const checkRes = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=100', {
+      method: 'GET',
+      headers: {
+        'x-goog-api-key': keyToTest,
+        'User-Agent': 'aistudio-build',
+      },
+      signal: AbortSignal.timeout(6500),
+    });
 
     if (checkRes.ok) {
       const data: any = await checkRes.json().catch(() => ({}));
@@ -815,7 +1078,7 @@ app.post('/api/ai/validate-key', async (req: Request, res: Response): Promise<vo
       }
       res.json({
         valid: true,
-        message: 'Chave Gemini válida e conectada!',
+        message: 'Chave Google Gemini conectada!',
       });
       return;
     }
@@ -832,15 +1095,278 @@ app.post('/api/ai/validate-key', async (req: Request, res: Response): Promise<vo
       return;
     }
 
+    if (checkRes.status === 503) {
+      res.json({
+        valid: true,
+        quotaWarning: true,
+        message: 'Chave Gemini reconhecida (pico temporário 503 no Google).',
+      });
+      return;
+    }
+
     res.status(401).json({
       valid: false,
       message: errMsg || 'Chave de API inválida ou sem permissão.',
     });
   } catch (error: any) {
-    console.warn('Erro ao validar chave:', error?.message || error);
+    console.warn('Erro ao validar chave Gemini');
     res.status(500).json({
       valid: false,
       message: error?.message || 'Erro ao conectar à API do Google.',
+    });
+  }
+});
+
+app.post('/api/ai/gemini/discover', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const useServerKey = Boolean(req.body?.useServerKey);
+    const resolvedKey = resolveGeminiKeyFromRequest(useServerKey, req.body?.apiKey);
+    if (!resolvedKey) {
+      res.status(503).json({
+        error: 'Nenhuma chave Gemini configurada no servidor.',
+        models: DEFAULT_SERVER_FALLBACK_MODELS,
+      });
+      return;
+    }
+
+    const models = await discoverAvailableGeminiModels(resolvedKey);
+    res.json({
+      models,
+      usedServerKey: resolvedKey === (process.env.GEMINI_API_KEY || '').trim(),
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      error: err?.message || 'Falha ao listar modelos Gemini no servidor.',
+      models: DEFAULT_SERVER_FALLBACK_MODELS,
+    });
+  }
+});
+
+const PROHIBITED_DEPRECATED_GEMINI_PREFIXES = [
+  'gemini-1.0',
+  'gemini-1.5',
+  'gemini-2.0',
+  'gemini-pro',
+];
+
+function extractJsonObjectSafe(rawText: string): any {
+  const cleaned = String(rawText || '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(cleaned || '{}');
+  } catch {
+    const match = cleaned.match(/\{[\s\S]*\}/);
+    if (match) {
+      return JSON.parse(match[0]);
+    }
+    throw new Error('A IA retornou uma resposta fora do formato JSON esperado.');
+  }
+}
+
+app.post('/api/ai/gemini/generate-part', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const useServerKey = Boolean(req.body?.useServerKey);
+    const resolvedKey = resolveGeminiKeyFromRequest(useServerKey, req.body?.apiKey);
+    if (!resolvedKey) {
+      res.status(503).json({
+        error: 'Nenhuma chave Gemini configurada no servidor.',
+        code: 503,
+      });
+      return;
+    }
+
+    const rawModel = String(req.body?.model || '').replace(/^models\//, '').trim();
+    if (!/^[a-zA-Z0-9._:-]{2,100}$/.test(rawModel)) {
+      res.status(400).json({ error: 'Nome de modelo Gemini inválido.', code: 400 });
+      return;
+    }
+    const lowerModel = rawModel.toLowerCase();
+    if (PROHIBITED_DEPRECATED_GEMINI_PREFIXES.some((p) => lowerModel === p || lowerModel.startsWith(`${p}-`))) {
+      res.status(400).json({ error: `Modelo ${rawModel} descontinuado.`, code: 400 });
+      return;
+    }
+
+    const rawParts = Array.isArray(req.body?.parts) ? req.body.parts : [];
+    if (rawParts.length === 0 || rawParts.length > 80) {
+      res.status(400).json({ error: 'Conteúdo da requisição inválido.', code: 400 });
+      return;
+    }
+
+    const sanitizedParts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+    for (const part of rawParts) {
+      if (part && typeof part.text === 'string') {
+        sanitizedParts.push({ text: part.text.slice(0, 40000) });
+      } else if (
+        part &&
+        part.inlineData &&
+        typeof part.inlineData.mimeType === 'string' &&
+        typeof part.inlineData.data === 'string'
+      ) {
+        const mime = part.inlineData.mimeType.trim().toLowerCase();
+        if (!mime.startsWith('image/') && !mime.startsWith('video/')) {
+          res.status(400).json({ error: 'Tipo de mídia não suportado.', code: 400 });
+          return;
+        }
+        sanitizedParts.push({
+          inlineData: {
+            mimeType: mime,
+            data: part.inlineData.data,
+          },
+        });
+      }
+    }
+
+    if (sanitizedParts.length === 0) {
+      res.status(400).json({ error: 'Nenhuma parte válida enviada para análise.', code: 400 });
+      return;
+    }
+
+    const allowedCodesList: string[] = Array.isArray(req.body?.allowedCodesList)
+      ? req.body.allowedCodesList.map((c: any) => String(c).trim().toUpperCase()).filter(Boolean).slice(0, 20)
+      : [];
+
+    const aiClient = createServerGeminiClient(resolvedKey);
+    const isGemma = rawModel.startsWith('gemma-');
+
+    const buildConfig = (advanced: boolean) => {
+      if (isGemma) return { temperature: 0.1 };
+      const cfg: any = {
+        systemInstruction: `Você é o Árbitro Chefe oficial da FIRST LEGO League (Temporada BIOGLOW), rigorosamente treinado no Livro de Regras do Robot Game. Inspecione TODAS as zonas do tapete (Esquerda, Topo-Esquerda, Centro, Topo-Direita, Direita e Bases Intercambiáveis Mina/Cidade/Fazenda) comparando estado inicial vs estado final e a ação do robô. NÃO pare nas primeiras 1 ou 2 missões — identifique TODAS as missões visivelmente realizadas dentro de: [${allowedCodesList.join(', ')}]. Aplique exatamente os critérios de toque no tapete, restrição de equipamento, estado inicial e bônus das bases intercambiáveis. Quando houver dúvida visual real (ex.: contato limite com o tapete, equipamento encostando no fim ou base oculta), defina needsVerification = true com uma verificationQuestion objetiva em português e cite a regra em ruleReference. Retorne estritamente JSON válido.`,
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            estimatedTotalScore: { type: Type.NUMBER },
+            totalTimeFormatted: { type: Type.STRING },
+            totalTimeSeconds: { type: Type.NUMBER },
+            overallConfidence: { type: Type.NUMBER },
+            summary: { type: Type.STRING },
+            trajectoryNotes: { type: Type.STRING },
+            mechanismNotes: { type: Type.STRING },
+            missionsDetected: {
+              type: Type.ARRAY,
+              description:
+                'Lista completa de TODAS as missões visivelmente realizadas ou pontuadas neste trecho/mesa (não omita missões visíveis).',
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  missionCode: { type: Type.STRING },
+                  status: { type: Type.STRING },
+                  estimatedScore: { type: Type.NUMBER },
+                  timestampEstimate: { type: Type.STRING },
+                  evidenceDescription: { type: Type.STRING },
+                  confidence: { type: Type.NUMBER },
+                  needsVerification: { type: Type.BOOLEAN },
+                  verificationQuestion: { type: Type.STRING },
+                  ruleReference: { type: Type.STRING },
+                },
+                required: ['missionCode', 'status', 'estimatedScore', 'evidenceDescription'],
+              },
+            },
+          },
+          required: ['estimatedTotalScore', 'missionsDetected', 'summary'],
+        },
+      };
+      if (advanced) {
+        if (rawModel.includes('4-hydrogen')) {
+          cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+          cfg.mediaResolution = MediaResolution.MEDIA_RESOLUTION_HIGH;
+        } else if (rawModel.includes('3.5-flash') || rawModel.includes('3.1-flash')) {
+          if (rawModel.includes('lite')) {
+            cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.MEDIUM };
+            cfg.mediaResolution = MediaResolution.MEDIA_RESOLUTION_MEDIUM;
+          } else {
+            cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+            cfg.mediaResolution = MediaResolution.MEDIA_RESOLUTION_MEDIUM;
+          }
+        } else if (rawModel.includes('3-flash') || rawModel.includes('3.8-flash')) {
+          cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+          cfg.mediaResolution = MediaResolution.MEDIA_RESOLUTION_MEDIUM;
+        } else if (rawModel.includes('2.5')) {
+          cfg.mediaResolution = MediaResolution.MEDIA_RESOLUTION_HIGH;
+        }
+      }
+      return cfg;
+    };
+
+    const modelTimeoutMs = rawModel.includes('3.8-flash') ? 18000 : 38000;
+    const timeoutPromise = new Promise((_, reject) =>
+      setTimeout(
+        () => reject(new Error(`Tempo limite (${Math.round(modelTimeoutMs / 1000)}s) no modelo ${rawModel}`)),
+        modelTimeoutMs
+      )
+    );
+
+    let response: any;
+    try {
+      response = await Promise.race([
+        aiClient.models.generateContent({
+          model: rawModel,
+          contents: { parts: sanitizedParts },
+          config: buildConfig(true),
+        }),
+        timeoutPromise,
+      ]);
+    } catch (firstErr: any) {
+      const msg = String(firstErr?.message || '');
+      if (
+        !isGemma &&
+        (msg.includes('INVALID_ARGUMENT') ||
+          msg.includes('400') ||
+          msg.toLowerCase().includes('thinking') ||
+          msg.toLowerCase().includes('mediaresolution'))
+      ) {
+        response = await Promise.race([
+          aiClient.models.generateContent({
+            model: rawModel,
+            contents: { parts: sanitizedParts },
+            config: buildConfig(false),
+          }),
+          timeoutPromise,
+        ]);
+      } else {
+        throw firstErr;
+      }
+    }
+
+    const rawResponseText = String(response?.text || '').trim();
+    if (!rawResponseText) {
+      throw new Error(`Modelo ${rawModel} retornou resposta vazia.`);
+    }
+    const parsedData = extractJsonObjectSafe(rawResponseText);
+    if (!parsedData || typeof parsedData !== 'object' || !Array.isArray(parsedData.missionsDetected)) {
+      throw new Error(`Modelo ${rawModel} retornou JSON incompleto sem lista de missões.`);
+    }
+
+    res.json({
+      parsedData,
+      model: rawModel,
+      usedServerKey: resolvedKey === (process.env.GEMINI_API_KEY || '').trim(),
+    });
+  } catch (err: any) {
+    const rawMsg = extractGeminiRawErrorText(err);
+    const statusFromErr = Number(err?.status || err?.code || 0);
+    let httpStatus = statusFromErr >= 400 && statusFromErr < 600 ? statusFromErr : 0;
+    if (!httpStatus) {
+      const lower = rawMsg.toLowerCase();
+      if (lower.includes('401') || lower.includes('403') || lower.includes('api_key_invalid') || lower.includes('permission_denied')) {
+        httpStatus = 401;
+      } else if (lower.includes('429') || lower.includes('resource_exhausted') || lower.includes('quota')) {
+        httpStatus = 429;
+      } else if (lower.includes('503') || lower.includes('unavailable') || lower.includes('high demand') || lower.includes('tempo limite')) {
+        httpStatus = 503;
+      } else if (lower.includes('404') || lower.includes('not_found')) {
+        httpStatus = 404;
+      } else {
+        httpStatus = 500;
+      }
+    }
+    res.status(httpStatus).json({
+      error: rawMsg || 'Falha ao consultar Gemini no servidor.',
+      code: httpStatus,
     });
   }
 });
@@ -1023,6 +1549,43 @@ async function splitVideoIntoSegmentsWithFfmpeg(
   return encoded
     .filter((s): s is VideoSegmentSpec => Boolean(s))
     .sort((a, b) => a.index - b.index);
+}
+
+async function extractStoryboardWithFfmpeg(
+  inputPath: string,
+  totalDurationSec: number
+): Promise<{ filePath: string; sizeBytes: number } | null> {
+  const outPath = `${inputPath}_storyboard.jpg`;
+  const safeDur = Math.max(3, totalDurationSec || 60);
+  const fpsExpr = (9 / safeDur).toFixed(4);
+  try {
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-i',
+        inputPath,
+        '-vf',
+        `fps=${fpsExpr},scale=384:-2,tile=3x3`,
+        '-frames:v',
+        '1',
+        '-q:v',
+        '4',
+        outPath,
+      ],
+      { timeout: 35000 }
+    );
+    const stat = await fs.promises.stat(outPath);
+    if (stat.size > 1000) {
+      return { filePath: outPath, sizeBytes: stat.size };
+    }
+    fs.promises.unlink(outPath).catch(() => {});
+    return null;
+  } catch (err: any) {
+    console.warn('[FrancoDroid FFmpeg] Falha ao gerar storyboard:', err?.message);
+    fs.promises.unlink(outPath).catch(() => {});
+    return null;
+  }
 }
 
 function buildReferenceImagesFromStored(
@@ -1373,14 +1936,7 @@ async function runAnalysisJob(
   if (params.uploadedFile?.path) tempFilesToCleanup.push(params.uploadedFile.path);
   const remoteFilesToDelete: string[] = [];
 
-  const aiClient = new GoogleGenAI({
-    apiKey: params.apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+  const aiClient = createServerGeminiClient(params.apiKey);
 
   const updateJob = (patch: Partial<AnalysisJobState>) => {
     const current = analysisJobs.get(jobId);
@@ -1864,6 +2420,50 @@ DETALHES CRÍTICOS:
         (splitMode === 'parts' || (splitMode === 'auto' && probedDuration > 40));
 
       const analyzeInParts = async (targetDurationSec: number) => {
+        // For <= 85s videos (including 1-minute HEVC/.mov), extract ONE crisp 3x3 JPEG storyboard via FFmpeg first!
+        if (targetDurationSec <= 85) {
+          updateJob({
+            stage: 'optimizing',
+            progress: 36,
+            message: `Gerando painel cronológico leve (${formatSecShort(targetDurationSec)})...`,
+          });
+          const sb = await extractStoryboardWithFfmpeg(params.uploadedFile!.path, targetDurationSec);
+          if (sb) {
+            tempFilesToCleanup.push(sb.filePath);
+            const sbBuf = await fs.promises.readFile(sb.filePath);
+            const sbPart = {
+              inlineData: {
+                mimeType: 'image/jpeg',
+                data: sbBuf.toString('base64'),
+              },
+            };
+            const { parsedData, successfulModel } = await runGeminiOnMediaPart(
+              sbPart,
+              buildPromptForMedia(
+                `Painel cronológico 3x3 (9 quadros) do vídeo completo (${formatSecShort(targetDurationSec)}). Leia da esquerda para direita, de cima para baixo.`
+              ),
+              50,
+              'Analisando painel do vídeo',
+              { isMultiPart: true }
+            );
+            const sanitized = sanitizeAnalysisOutput(
+              parsedData,
+              allowedSanitizeList,
+              hasGabarito,
+              relevantTraining.length,
+              cleanedInformed
+            );
+            if (sanitized.totalTimeSeconds === 0) {
+              sanitized.totalTimeSeconds = Math.round(targetDurationSec);
+              sanitized.totalTimeFormatted = formatSecShort(targetDurationSec);
+            }
+            return {
+              modelUsed: successfulModel,
+              merged: sanitized,
+            };
+          }
+        }
+
         updateJob({
           stage: 'optimizing',
           progress: 36,
@@ -2059,6 +2659,9 @@ DETALHES CRÍTICOS:
               msgLower.includes('payload') ||
               msgLower.includes('too large') ||
               msgLower.includes('413') ||
+              msgLower.includes('503') ||
+              msgLower.includes('unavailable') ||
+              msgLower.includes('high demand') ||
               msgLower.includes('tempo limite') ||
               msgLower.includes('resource_exhausted') ||
               msgLower.includes('429'));
