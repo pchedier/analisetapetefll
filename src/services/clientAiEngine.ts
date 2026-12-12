@@ -234,6 +234,23 @@ export function isTransientOverloadError(err: unknown): boolean {
   );
 }
 
+export function isPayloadOrTokenLimitError(err: unknown): boolean {
+  const text = extractErrorText(err).toLowerCase();
+  const status = Number((err as any)?.status || (err as any)?.code || 0);
+  return (
+    status === 413 ||
+    text.includes('413') ||
+    text.includes('payload') ||
+    text.includes('too large') ||
+    text.includes('token count') ||
+    text.includes('tokens per minute') ||
+    text.includes('request entity') ||
+    text.includes('context length') ||
+    text.includes('exceeds the maximum') ||
+    text.includes('request_too_large')
+  );
+}
+
 export function isAuthOrInvalidKeyError(err: unknown): boolean {
   const text = extractErrorText(err).toLowerCase();
   return (
@@ -260,8 +277,8 @@ export function formatClientGeminiError(err: unknown): string {
   if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota') || lower.includes('rate limit')) {
     return 'Cota gratuita atingida nas chaves disponíveis. As partes concluídas foram salvas — aguarde ~20s ou adicione uma Chave Reserva e clique em Continuar.';
   }
-  if (lower.includes('payload size') || lower.includes('token count') || lower.includes('too large') || lower.includes('413')) {
-    return 'O trecho enviado ultrapassou o limite de tamanho da API. Use o recorte de tempo abaixo para analisar uma saída por vez.';
+  if (isPayloadOrTokenLimitError(err)) {
+    return 'Esta rota de IA atingiu limite de tokens no momento. Tente novamente ou use uma chave alternativa — o progresso salvo continua intacto.';
   }
   return extracted || 'Falha ao processar análise com a IA.';
 }
@@ -1538,19 +1555,29 @@ export async function analyzeMediaClientSide(params: {
   const hasGabarito = relevantRefImages.length > 0;
   const referenceParts: any[] = [];
   if (hasGabarito) {
-    referenceParts.push({ text: 'FOTOS DE GABARITO DA EQUIPE (compare o estado final de cada missão):' });
-    for (const refImg of relevantRefImages) {
-      let refMime = 'image/jpeg';
-      let refData = refImg.base64;
-      if (refData.includes(';base64,')) {
-        const sp = refData.split(';base64,');
-        refMime = sp[0].replace('data:', '') || 'image/jpeg';
-        refData = sp[1];
+    const refLabelsText = relevantRefImages
+      .map((r) => `[GABARITO] ${r.missionCode} | Pasta: "${r.tierLabel}" | Pontos: ${r.points}`)
+      .join('\n');
+    referenceParts.push({
+      text: `FOTOS DE GABARITO DA EQUIPE (${relevantRefImages.length} missões):\n${refLabelsText}`,
+    });
+
+    const normalizedRefs = relevantRefImages.map((r) => {
+      let data = r.base64;
+      if (data.includes(';base64,')) {
+        data = data.split(';base64,')[1] || data;
       }
-      referenceParts.push({
-        text: `[GABARITO] ${refImg.missionCode} | Pasta: "${refImg.tierLabel}" | Pontos: ${refImg.points}`,
-      });
-      referenceParts.push({ inlineData: { mimeType: refMime, data: refData } });
+      return { label: `${r.missionCode} (${r.points}pts)`, base64Data: data };
+    });
+
+    if (normalizedRefs.length === 1) {
+      referenceParts.push({ inlineData: { mimeType: 'image/jpeg', data: normalizedRefs[0].base64Data } });
+    } else {
+      // Pack up to 12 reference photos into ONE crisp ~220KB mosaic so API payloads NEVER overflow 413!
+      const refMosaicB64 = await stitchLabeledImagesIntoGrid(normalizedRefs, 4, 300, 0.68);
+      if (refMosaicB64) {
+        referenceParts.push({ inlineData: { mimeType: 'image/jpeg', data: refMosaicB64 } });
+      }
     }
   }
 
@@ -1652,6 +1679,15 @@ VALORES VÁLIDOS DE PONTUAÇÃO:
 ${compactGuide}
 `;
 
+  const buildSlimPrompt = (segmentNote = '', alreadyDetectedSummary = '') => `
+Árbitro FLL BIOGLOW (${normalizedMode === 'execution' ? 'EXECUÇÃO: só o que o robô tocou/moveu' : 'ROUND COMPLETO: tapete inteiro M01–M15 + M10 intacta'}).
+${segmentNote ? `MÍDIA: ${segmentNote}\n` : ''}${alreadyDetectedSummary ? `JÁ DETECTADAS ANTES: ${alreadyDetectedSummary}\n` : ''}${scopeInstruction}
+Bases: M13=${effectiveDockConfig.m13}, M14=${effectiveDockConfig.m14}, M15=${effectiveDockConfig.m15}.
+${trainingPromptSection}
+REGRAS & PONTOS:
+${compactGuide}
+`;
+
   // Discover available vision models for every configured key slot upfront (cached)
   onProgress(8, `Preparando ${activeSlots.length} chave(s) de IA...`);
   const modelsBySlotId: Record<number, string[]> = {};
@@ -1683,27 +1719,75 @@ ${compactGuide}
     routeCooldownUntil.set(rk, Date.now() + ms);
   };
 
+  const packMediaPartsUltraSlim = async (mediaParts: any[]): Promise<any[]> => {
+    const entries: Array<{ label: string; base64Data: string }> = [];
+    let pendingLabel = '';
+    for (const p of mediaParts) {
+      if (p?.text) pendingLabel = String(p.text);
+      else if (p?.inlineData?.data) {
+        entries.push({
+          label: pendingLabel || `Quadro ${entries.length + 1}`,
+          base64Data: String(p.inlineData.data),
+        });
+        pendingLabel = '';
+      }
+    }
+    if (entries.length === 0) return mediaParts;
+    const cols = entries.length > 2 ? 2 : entries.length;
+    const cellW = entries.length > 4 ? 380 : 480;
+    const combinedB64 = await stitchLabeledImagesIntoGrid(entries, cols, cellW, 0.66);
+    return [
+      {
+        text: `PAINEL COMPACTO (${entries.map((e, idx) => `#${idx + 1}: ${e.label}`).join(' | ')}):`,
+      },
+      { inlineData: { mimeType: 'image/jpeg', data: combinedB64 } },
+    ];
+  };
+
   const executeGeminiCandidate = async (
     candidate: RouteCandidate,
     mediaParts: any[],
     promptText: string,
-    skipReferences: boolean
+    skipReferences: boolean,
+    ultraSlim = false,
+    slimPromptText?: string
   ): Promise<any> => {
     const isGemma = candidate.model.startsWith('gemma-');
-    const compactRefs = skipReferences ? [] : referenceParts;
-    const compactTrain = skipReferences ? [] : trainingParts;
+    const useSlimNow = ultraSlim;
+    const compactRefs = skipReferences || useSlimNow ? [] : referenceParts;
+    const compactTrain = skipReferences || useSlimNow ? [] : trainingParts;
+    const activeMedia = useSlimNow ? await packMediaPartsUltraSlim(mediaParts) : mediaParts;
+    const activePrompt = useSlimNow && slimPromptText ? slimPromptText : promptText;
 
-    const multimodalParts = [
-      ...compactRefs,
-      ...compactTrain,
-      { text: 'MÍDIA DO ROUND:' },
-      ...mediaParts,
-      {
-        text: isGemma
-          ? `Árbitro FLL BIOGLOW. Códigos permitidos: [${allowedCodesList.join(', ')}].\n${promptText}\n${JSON_SCHEMA_HINT}`
-          : promptText,
-      },
-    ];
+    const buildBodyJson = (partsList: any[], promptStr: string) => {
+      const multimodalParts = [
+        ...partsList,
+        {
+          text: isGemma
+            ? `Árbitro FLL BIOGLOW. Códigos permitidos: [${allowedCodesList.join(', ')}].\n${promptStr}\n${JSON_SCHEMA_HINT}`
+            : promptStr,
+        },
+      ];
+      return JSON.stringify({
+        model: candidate.model,
+        useServerKey: !candidate.apiKey || candidate.apiKey === SERVER_GEMINI_KEY_TOKEN,
+        apiKey: !candidate.apiKey || candidate.apiKey === SERVER_GEMINI_KEY_TOKEN ? undefined : candidate.apiKey,
+        allowedCodesList,
+        captureMode: normalizedMode,
+        parts: multimodalParts,
+      });
+    };
+
+    let bodyJson = buildBodyJson([...compactRefs, ...compactTrain, { text: 'MÍDIA DO ROUND:' }, ...activeMedia], activePrompt);
+
+    // Pre-flight byte budget guard (never exceed 3.2 MB over any proxy/API!)
+    if (!useSlimNow && bodyJson.length > 3_200_000) {
+      const slimMedia = await packMediaPartsUltraSlim(mediaParts);
+      bodyJson = buildBodyJson(
+        [{ text: 'MÍDIA DO ROUND (compactada automaticamente):' }, ...slimMedia],
+        slimPromptText || activePrompt
+      );
+    }
 
     const ctrl = new AbortController();
     const abortRelay = () => ctrl.abort();
@@ -1711,19 +1795,11 @@ ${compactGuide}
     const timer = window.setTimeout(() => ctrl.abort(), 70000);
 
     try {
-      const useServerKey = !candidate.apiKey || candidate.apiKey === SERVER_GEMINI_KEY_TOKEN;
       const res = await fetch('./api/ai/gemini/generate-part', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: ctrl.signal,
-        body: JSON.stringify({
-          model: candidate.model,
-          useServerKey,
-          apiKey: useServerKey ? undefined : candidate.apiKey,
-          allowedCodesList,
-          captureMode: normalizedMode,
-          parts: multimodalParts,
-        }),
+        body: bodyJson,
       });
       window.clearTimeout(timer);
       signal?.removeEventListener('abort', abortRelay);
@@ -1740,7 +1816,7 @@ ${compactGuide}
       signal?.removeEventListener('abort', abortRelay);
       if (signal?.aborted) throw new Error('ABORTED');
       if (err?.name === 'AbortError') {
-        throw new Error(`Tempo limite (60s) no modelo ${candidate.model}`);
+        throw new Error(`Tempo limite (70s) no modelo ${candidate.model}`);
       }
       throw err;
     }
@@ -1750,85 +1826,107 @@ ${compactGuide}
     candidate: RouteCandidate,
     mediaParts: any[],
     promptText: string,
-    skipReferences: boolean
+    skipReferences: boolean,
+    ultraSlim = false,
+    slimPromptText?: string
   ): Promise<any> => {
     const endpoint =
       candidate.provider === 'groq'
         ? 'https://api.groq.com/openai/v1/chat/completions'
         : 'https://openrouter.ai/api/v1/chat/completions';
 
-    // Keep text rule/tier notes for all providers; limit extra reference images on smaller-window providers without dropping any round media!
-    const maxRefImgs = skipReferences ? 0 : candidate.provider === 'groq' ? 0 : 2;
-    let refAdded = 0;
-    const rawItems: any[] = [
-      {
-        type: 'text',
-        text: `Você é um árbitro rigoroso da FLL (BIOGLOW). Modo: ${normalizedMode === 'execution' ? 'EXECUÇÃO' : 'ROUND COMPLETO'}. Códigos permitidos: [${allowedCodesList.join(', ')}].\n${JSON_SCHEMA_HINT}`,
-      },
-    ];
+    const buildOpenAiBody = async (slimMode: boolean) => {
+      const maxRefImgs = skipReferences || slimMode ? 0 : candidate.provider === 'groq' ? 0 : 1;
+      let refAdded = 0;
+      const rawItems: any[] = [
+        {
+          type: 'text',
+          text: `Você é um árbitro rigoroso da FLL (BIOGLOW). Modo: ${normalizedMode === 'execution' ? 'EXECUÇÃO' : 'ROUND COMPLETO'}. Códigos permitidos: [${allowedCodesList.join(', ')}].\n${JSON_SCHEMA_HINT}`,
+        },
+      ];
 
-    if (!skipReferences) {
-      for (const p of [...referenceParts, ...trainingParts]) {
-        if (p?.text) {
-          if (refAdded < maxRefImgs || String(p.text).startsWith('[EXEMPLO')) {
-            rawItems.push({ type: 'text', text: p.text });
+      if (!skipReferences && !slimMode) {
+        for (const p of [...referenceParts, ...trainingParts]) {
+          if (p?.text) {
+            if (refAdded < maxRefImgs || String(p.text).startsWith('[EXEMPLO')) {
+              rawItems.push({ type: 'text', text: p.text });
+            }
+          } else if (p?.inlineData?.data && refAdded < maxRefImgs) {
+            refAdded++;
+            rawItems.push({
+              type: 'image_url',
+              image_url: { url: `data:${p.inlineData.mimeType || 'image/jpeg'};base64,${p.inlineData.data}` },
+            });
           }
-        } else if (p?.inlineData?.data && refAdded < maxRefImgs) {
-          refAdded++;
-          rawItems.push({
-            type: 'image_url',
-            image_url: { url: `data:${p.inlineData.mimeType || 'image/jpeg'};base64,${p.inlineData.data}` },
-          });
         }
       }
-    }
 
-    rawItems.push({ type: 'text', text: 'MÍDIA DO ROUND:' });
-    const mediaImageEntries: Array<{ label: string; base64Data: string }> = [];
-    let pendingLabel = '';
-    for (const p of mediaParts) {
-      if (p?.text) pendingLabel = String(p.text);
-      else if (p?.inlineData?.data) {
-        mediaImageEntries.push({
-          label: pendingLabel || `Quadro ${mediaImageEntries.length + 1}`,
-          base64Data: String(p.inlineData.data),
-        });
-        pendingLabel = '';
-      }
-    }
-
-    // Never drop start frames or extra photos on Groq — stitch into a single labeled high-res grid if >3 images
-    if (candidate.provider === 'groq' && mediaImageEntries.length > 3) {
-      const combinedB64 = await stitchLabeledImagesIntoGrid(mediaImageEntries, 2, 620, 0.8);
-      rawItems.push({
-        type: 'text',
-        text: `PAINEL COMBINADO COM TODAS AS ${mediaImageEntries.length} IMAGENS (${mediaImageEntries.map((e, i) => `#${i + 1}: ${e.label}`).join(' | ')}):`,
-      });
-      rawItems.push({
-        type: 'image_url',
-        image_url: { url: `data:image/jpeg;base64,${combinedB64}` },
-      });
-    } else {
-      for (const p of mediaParts) {
-        if (p?.text) rawItems.push({ type: 'text', text: p.text });
+      rawItems.push({ type: 'text', text: 'MÍDIA DO ROUND:' });
+      const effectiveParts = slimMode ? await packMediaPartsUltraSlim(mediaParts) : mediaParts;
+      const mediaImageEntries: Array<{ label: string; base64Data: string }> = [];
+      let pendingLabel = '';
+      for (const p of effectiveParts) {
+        if (p?.text) pendingLabel = String(p.text);
         else if (p?.inlineData?.data) {
-          rawItems.push({
-            type: 'image_url',
-            image_url: { url: `data:${p.inlineData.mimeType || 'image/jpeg'};base64,${p.inlineData.data}` },
+          mediaImageEntries.push({
+            label: pendingLabel || `Quadro ${mediaImageEntries.length + 1}`,
+            base64Data: String(p.inlineData.data),
           });
+          pendingLabel = '';
         }
       }
-    }
-    rawItems.push({ type: 'text', text: promptText });
 
-    const contentItems: any[] = [];
-    for (const item of rawItems) {
-      const prev = contentItems[contentItems.length - 1];
-      if (item.type === 'text' && prev?.type === 'text') {
-        prev.text = `${prev.text}\n${item.text}`;
+      // Never drop start frames or extra photos on Groq — stitch into a single labeled high-res grid if >3 images
+      if (candidate.provider === 'groq' && mediaImageEntries.length > 3) {
+        const combinedB64 = await stitchLabeledImagesIntoGrid(mediaImageEntries, 2, 540, 0.72);
+        rawItems.push({
+          type: 'text',
+          text: `PAINEL COMBINADO COM TODAS AS ${mediaImageEntries.length} IMAGENS (${mediaImageEntries.map((e, i) => `#${i + 1}: ${e.label}`).join(' | ')}):`,
+        });
+        rawItems.push({
+          type: 'image_url',
+          image_url: { url: `data:image/jpeg;base64,${combinedB64}` },
+        });
       } else {
-        contentItems.push(item);
+        for (const p of effectiveParts) {
+          if (p?.text) rawItems.push({ type: 'text', text: p.text });
+          else if (p?.inlineData?.data) {
+            rawItems.push({
+              type: 'image_url',
+              image_url: { url: `data:${p.inlineData.mimeType || 'image/jpeg'};base64,${p.inlineData.data}` },
+            });
+          }
+        }
       }
+
+      const chosenPrompt =
+        slimMode || candidate.provider === 'groq'
+          ? slimPromptText || promptText
+          : promptText;
+      rawItems.push({ type: 'text', text: chosenPrompt });
+
+      const contentItems: any[] = [];
+      for (const item of rawItems) {
+        const prev = contentItems[contentItems.length - 1];
+        if (item.type === 'text' && prev?.type === 'text') {
+          prev.text = `${prev.text}\n${item.text}`;
+        } else {
+          contentItems.push(item);
+        }
+      }
+
+      return JSON.stringify({
+        model: candidate.model,
+        messages: [{ role: 'user', content: contentItems }],
+        temperature: 0.1,
+        max_tokens: 2600,
+      });
+    };
+
+    let bodyJson = await buildOpenAiBody(ultraSlim);
+    const maxBudget = candidate.provider === 'groq' ? 2_400_000 : 4_200_000;
+    if (!ultraSlim && bodyJson.length > maxBudget) {
+      bodyJson = await buildOpenAiBody(true);
     }
 
     const ctrl = new AbortController();
@@ -1850,12 +1948,7 @@ ${compactGuide}
         method: 'POST',
         headers,
         signal: ctrl.signal,
-        body: JSON.stringify({
-          model: candidate.model,
-          messages: [{ role: 'user', content: contentItems }],
-          temperature: 0.1,
-          max_tokens: 2600,
-        }),
+        body: bodyJson,
       });
       window.clearTimeout(timer);
       signal?.removeEventListener('abort', abortRelay);
@@ -1879,7 +1972,7 @@ ${compactGuide}
 
   /**
    * Walks the entire multi-key + multi-model failover queue for ONE segment or image.
-   * Immediately jumps to Backup Slot 2 or 3 if Slot 1 fails (503/429/timeout) without losing prior segments!
+   * Auto-compresses to ultra-slim mode on any size/token limit and jumps to backups without losing progress!
    */
   const executeWithZeroLossFailover = async (
     mediaParts: any[],
@@ -1887,7 +1980,8 @@ ${compactGuide}
     progressPct: number,
     stepTitle: string,
     telemetryBase: AnalysisTelemetry,
-    skipReferences = false
+    skipReferences = false,
+    slimPromptText?: string
   ): Promise<{ parsedData: any; candidate: RouteCandidate }> => {
     const queue = buildFailoverRouteQueue({
       slots: activeSlots,
@@ -1902,6 +1996,12 @@ ${compactGuide}
 
     let lastErr: unknown = null;
     let sawTransient = false;
+    let sawPayloadLimit = false;
+
+    const invokeCandidate = (cand: RouteCandidate, skipRefs: boolean, ultraSlim: boolean) =>
+      cand.provider === 'gemini'
+        ? executeGeminiCandidate(cand, mediaParts, promptText, skipRefs, ultraSlim, slimPromptText)
+        : executeOpenAiCompatibleCandidate(cand, mediaParts, promptText, skipRefs, ultraSlim, slimPromptText);
 
     for (let i = 0; i < queue.length; i++) {
       if (signal?.aborted) throw new Error('ABORTED');
@@ -1921,10 +2021,28 @@ ${compactGuide}
       );
 
       try {
-        const parsedData =
-          cand.provider === 'gemini'
-            ? await executeGeminiCandidate(cand, mediaParts, promptText, skipReferences)
-            : await executeOpenAiCompatibleCandidate(cand, mediaParts, promptText, skipReferences);
+        let parsedData: any;
+        try {
+          parsedData = await invokeCandidate(cand, skipReferences, false);
+        } catch (firstTryErr: any) {
+          if (signal?.aborted || String(firstTryErr?.message || '') === 'ABORTED') throw new Error('ABORTED');
+          if (isPayloadOrTokenLimitError(firstTryErr)) {
+            sawPayloadLimit = true;
+            onProgress(
+              Math.min(95, progressPct + Math.min(8, i)),
+              `${stepTitle} · Compactando envio (${cand.model})...`,
+              {
+                ...telemetryBase,
+                activeSlotId: cand.slotId,
+                activeProvider: cand.provider,
+                activeModel: cand.model,
+              }
+            );
+            parsedData = await invokeCandidate(cand, true, true);
+          } else {
+            throw firstTryErr;
+          }
+        }
 
         if (!parsedData || typeof parsedData !== 'object' || !Array.isArray(parsedData.missionsDetected)) {
           throw new Error(`Resposta incompleta de ${cand.model} (sem lista de missões).`);
@@ -1947,33 +2065,32 @@ ${compactGuide}
         markRouteCooldown(cand.routeKey, err);
         if (stickyRouteKey === cand.routeKey) stickyRouteKey = null;
 
-        if (isTransientOverloadError(err)) {
-          sawTransient = true;
-        }
-        // Small breathing room only when switching between models/keys
+        if (isPayloadOrTokenLimitError(err)) sawPayloadLimit = true;
+        if (isTransientOverloadError(err)) sawTransient = true;
+
         if (i < queue.length - 1) {
           await new Promise((r) => window.setTimeout(r, 250));
         }
       }
     }
 
-    // Brief retry pass across healthy/diverse slots preserving references unless payload exceeded limits
-    const payloadTooLarge =
-      extractErrorText(lastErr).toLowerCase().includes('413') ||
-      extractErrorText(lastErr).toLowerCase().includes('payload') ||
-      extractErrorText(lastErr).toLowerCase().includes('too large');
+    // Retry pass across healthy/diverse slots (uses ultra-slim automatically if any limit was seen)
+    const useSlimOnRetry = sawPayloadLimit || isPayloadOrTokenLimitError(lastErr);
 
-    if (sawTransient && !signal?.aborted) {
+    if ((sawTransient || useSlimOnRetry) && !signal?.aborted) {
       const retrySlice = queue.slice(0, Math.min(3, queue.length));
-      onProgress(Math.min(95, progressPct + 4), 'Pico temporário nas APIs — tentando rota alternativa em 3s...', telemetryBase);
-      await new Promise((r) => window.setTimeout(r, 3200));
+      onProgress(
+        Math.min(95, progressPct + 4),
+        useSlimOnRetry
+          ? 'Reenviando em modo ultracompacto...'
+          : 'Pico temporário nas APIs — tentando rota alternativa em 3s...',
+        telemetryBase
+      );
+      await new Promise((r) => window.setTimeout(r, useSlimOnRetry ? 600 : 3200));
       for (const cand of retrySlice) {
         if (signal?.aborted) throw new Error('ABORTED');
         try {
-          const parsedData =
-            cand.provider === 'gemini'
-              ? await executeGeminiCandidate(cand, mediaParts, promptText, payloadTooLarge ? true : skipReferences)
-              : await executeOpenAiCompatibleCandidate(cand, mediaParts, promptText, payloadTooLarge ? true : skipReferences);
+          const parsedData = await invokeCandidate(cand, useSlimOnRetry ? true : skipReferences, useSlimOnRetry);
           stickyRouteKey = cand.routeKey;
           return { parsedData, candidate: cand };
         } catch (retryErr) {
@@ -1981,7 +2098,7 @@ ${compactGuide}
         }
       }
 
-      // If user slots hit transient 503/429 and server has GEMINI_API_KEY, rescue cleanly via server route
+      // If user slots hit transient limits and server has GEMINI_API_KEY, rescue cleanly via server route
       if (health.geminiConfigured && userSlots.length > 0 && !signal?.aborted) {
         const serverModels = await discoverGeminiModelsForKey(SERVER_GEMINI_KEY_TOKEN);
         for (const srvModel of serverModels.slice(0, 2)) {
@@ -2003,7 +2120,7 @@ ${compactGuide}
                 activeModel: srvModel,
               }
             );
-            const parsedData = await executeGeminiCandidate(srvCand, mediaParts, promptText, payloadTooLarge);
+            const parsedData = await invokeCandidate(srvCand, useSlimOnRetry, useSlimOnRetry);
             return { parsedData, candidate: srvCand };
           } catch (srvErr) {
             lastErr = srvErr;
@@ -2030,9 +2147,10 @@ ${compactGuide}
         ? `Otimizando ${photoBatch.length} fotos da mesa...`
         : 'Otimizando foto da mesa...'
     );
-    const maxDim = photoBatch.length > 3 ? 1150 : 1280;
+    const maxDim = photoBatch.length > 2 ? 960 : 1180;
+    const photoQuality = photoBatch.length > 2 ? 0.78 : 0.82;
     const compressedList = await Promise.all(
-      photoBatch.map((pf) => compressPhotoForAnalysis(pf, maxDim, 0.84))
+      photoBatch.map((pf) => compressPhotoForAnalysis(pf, maxDim, photoQuality))
     );
 
     const photoMediaParts: any[] = [];
@@ -2055,7 +2173,9 @@ ${compactGuide}
       buildPrompt(photoNote),
       45,
       photoBatch.length > 1 ? `Analisando ${photoBatch.length} fotos do tapete` : 'Analisando foto do tapete',
-      { currentPart: 1, totalParts: 1, completedParts: 0 }
+      { currentPart: 1, totalParts: 1, completedParts: 0 },
+      false,
+      buildSlimPrompt(photoNote)
     );
     const sanitized = sanitizeSegmentOutput(
       parsedData,
@@ -2141,10 +2261,10 @@ ${compactGuide}
   const isSingleSegment = segments.length === 1;
   const partFrameCount = isSingleSegment ? 12 : 8;
   const partCols = 4;
-  const partCellWidth = isSingleSegment ? 440 : 380;
-  const partStoryboardQuality = isSingleSegment ? 0.8 : 0.75;
-  const partTargetWidth = isSingleSegment ? 800 : 720;
-  const partJpegQuality = isSingleSegment ? 0.8 : 0.76;
+  const partCellWidth = isSingleSegment ? 380 : 340;
+  const partStoryboardQuality = isSingleSegment ? 0.76 : 0.72;
+  const partTargetWidth = isSingleSegment ? 760 : 660;
+  const partJpegQuality = isSingleSegment ? 0.78 : 0.72;
 
   const missingExtractTasks = segments
     .filter((seg) => !completedMap.has(seg.index))
@@ -2305,7 +2425,8 @@ ${compactGuide}
           totalParts: segments.length,
           completedParts: completedMap.size,
         },
-        false
+        false,
+        buildSlimPrompt(segmentDesc, alreadyDetectedSummary)
       );
 
       const sanitized = sanitizeSegmentOutput(
