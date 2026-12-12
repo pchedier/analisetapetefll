@@ -1,9 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import type { User } from 'firebase/auth';
 import { Navbar, TabKey } from './components/Navbar';
-import { RoundCaptureView } from './components/RoundCaptureView';
+import { MatchAnalyzerView } from './components/MatchAnalyzerView';
 import { AiKeysView } from './components/AiKeysView';
-import { FolderReferenceView, FolderMissionReference } from './components/FolderReferenceView';
+import { RulebookGabaritoView } from './components/RulebookGabaritoView';
 import { HistoryView } from './components/HistoryView';
 import { ToastContainer, ToastMessage } from './components/Toast';
 import { StorageService } from './services/storageService';
@@ -23,7 +23,14 @@ import {
 } from './services/clientAiEngine';
 import { DEFAULT_BIOGLOW_RULEBOOK } from './data/bioglowRulebook';
 import { TEAM_DRIVE_GABARITO_URL } from './data/teamConfig';
-import { Round, Mission, AiTrainingExample, MatDockConfig, RulebookKnowledge } from './types/fll';
+import {
+  AiTrainingExample,
+  FolderMissionReference,
+  MatDockConfig,
+  Mission,
+  Round,
+  RulebookKnowledge,
+} from './types/fll';
 
 const LOCAL_FOLDER_STORAGE_KEY = 'francodroid_fll_folder_refs_v2';
 
@@ -127,7 +134,6 @@ export default function App() {
     };
   }, []);
 
-  // Load cached gabarito automatically if user hasn't explicitly cleared it
   useEffect(() => {
     if (Object.keys(folderReferences).length === 0) {
       const wasCleared = localStorage.getItem('francodroid_gabarito_cleared') === '1';
@@ -317,7 +323,7 @@ export default function App() {
       setActiveTab('history');
     } catch {
       setRounds(StorageService.getRounds());
-      showToast('Round salvo localmente (verifique login Google para nuvem).', 'info');
+      showToast('Round salvo localmente.', 'info');
       setActiveTab('history');
     }
   };
@@ -385,7 +391,7 @@ export default function App() {
   const activeKeysCount = keySlots.filter((s) => Boolean(s.apiKey.trim())).length;
 
   return (
-    <div className="min-h-screen bg-[#0b1120] text-slate-100 flex flex-col selection:bg-cyan-500/30 selection:text-cyan-200">
+    <div className="min-h-screen bg-[#090d16] text-slate-100 flex flex-col selection:bg-cyan-500/30 selection:text-cyan-200">
       <Navbar
         activeTab={activeTab}
         onSelectTab={(tab) => setActiveTab(tab)}
@@ -402,9 +408,9 @@ export default function App() {
         }}
       />
 
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
         {activeTab === 'analyze' && (
-          <RoundCaptureView
+          <MatchAnalyzerView
             references={folderReferences}
             activeKeySlots={keySlots}
             serverGeminiConfigured={serverGeminiConfigured}
@@ -420,14 +426,6 @@ export default function App() {
             onNavigateToFolders={() => setActiveTab('folders')}
             onNavigateToApi={() => setActiveTab('api')}
             onSaveToHistory={handleSaveToHistory}
-            onShowToast={showToast}
-          />
-        )}
-
-        {activeTab === 'api' && (
-          <AiKeysView
-            onVaultChanged={(nextSlots) => setKeySlots(nextSlots)}
-            onNavigateToAnalyze={() => setActiveTab('analyze')}
             onShowToast={showToast}
           />
         )}
@@ -448,7 +446,7 @@ export default function App() {
         )}
 
         {activeTab === 'folders' && (
-          <FolderReferenceView
+          <RulebookGabaritoView
             references={folderReferences}
             rulebookKnowledge={rulebookKnowledge}
             onUploadRulebookPdf={handleUploadRulebookPdf}
@@ -458,9 +456,17 @@ export default function App() {
             onShowToast={showToast}
           />
         )}
+
+        {activeTab === 'api' && (
+          <AiKeysView
+            onVaultChanged={(nextSlots) => setKeySlots(nextSlots)}
+            onNavigateToAnalyze={() => setActiveTab('analyze')}
+            onShowToast={showToast}
+          />
+        )}
       </main>
 
-      <footer className="w-full max-w-6xl mx-auto px-4 sm:px-6 py-5 border-t border-slate-800/80 text-xs text-slate-500 flex flex-col sm:flex-row items-center justify-between gap-2">
+      <footer className="w-full max-w-7xl mx-auto px-4 sm:px-6 py-5 border-t border-slate-800/80 text-xs text-slate-500 flex flex-col sm:flex-row items-center justify-between gap-2">
         <span className="font-medium text-slate-400">FrancoDroid FLL Analytics</span>
         <span>Temporada BIOGLOW · Nacional</span>
       </footer>

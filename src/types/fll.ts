@@ -118,10 +118,35 @@ export interface AiMissionEvidence {
   ruleReference?: string;
 }
 
+export interface ReferencePhotoItem {
+  name: string;
+  url: string;
+  base64?: string;
+  points?: number;
+  tierLabel?: string;
+}
+
+export interface FolderMissionReference {
+  missionCode: string;
+  completaFiles: ReferencePhotoItem[];
+  parcialFiles: ReferencePhotoItem[];
+  incompletaFiles: ReferencePhotoItem[];
+  pointTiers?: Record<
+    string,
+    {
+      label: string;
+      points: number;
+      files: ReferencePhotoItem[];
+    }
+  >;
+}
+
 export interface AiAnalysisResult {
   id: string;
   analyzedAt: string;
   imagePreviewUrl?: string;
+  robotActionsObserved?: string[];
+  matZonesAudit?: string;
   summary: string;
   overallConfidence: number;
   trajectoryNotes: string;

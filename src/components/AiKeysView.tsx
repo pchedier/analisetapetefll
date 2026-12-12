@@ -26,11 +26,11 @@ interface AiKeysViewProps {
 }
 
 const GEMINI_PRIORITY_OPTIONS = [
-  { id: 'auto', label: 'Automático (Maior precisão primeiro + backup anti-503)' },
+  { id: 'auto', label: 'Automático (Maior precisão + backup anti-503)' },
   { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (Alta precisão)' },
-  { id: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash (Precisão FLL)' },
-  { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash-Lite (Mais rápido / anti-503)' },
-  { id: 'gemma-3-27b-it', label: 'Gemma 3 27B (Servidor alternativo)' },
+  { id: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash (Padrão vídeo)' },
+  { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash-Lite (Mais rápido)' },
+  { id: 'gemma-3-27b-it', label: 'Gemma 3 27B (Alternativa)' },
 ];
 
 export const AiKeysView: React.FC<AiKeysViewProps> = ({
@@ -111,9 +111,7 @@ export const AiKeysView: React.FC<AiKeysViewProps> = ({
       const check = await validateAnyAiKey(trimmed, effectiveProvider);
       if (check.valid) {
         const updated = slots.map((s) =>
-          s.id === slotId
-            ? { ...s, apiKey: trimmed, provider: check.provider }
-            : s
+          s.id === slotId ? { ...s, apiKey: trimmed, provider: check.provider } : s
         );
         persistSlots(updated);
         setStatusMap((prev) => ({
@@ -135,7 +133,9 @@ export const AiKeysView: React.FC<AiKeysViewProps> = ({
 
   const handleClearSlot = (slotId: 1 | 2 | 3) => {
     const next = slots.map((s) =>
-      s.id === slotId ? { ...s, apiKey: '', autoDetected: true, provider: 'gemini' as AiSlotProvider } : s
+      s.id === slotId
+        ? { ...s, apiKey: '', autoDetected: true, provider: 'gemini' as AiSlotProvider }
+        : s
     );
     persistSlots(next);
     setStatusMap((prev) => ({ ...prev, [slotId]: { state: 'idle' } }));
@@ -145,14 +145,14 @@ export const AiKeysView: React.FC<AiKeysViewProps> = ({
   const activeCount = slots.filter((s) => Boolean(s.apiKey.trim())).length;
 
   return (
-    <div className="max-w-3xl mx-auto space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-slate-800 pb-4">
-        <div className="space-y-1">
-          <h1 className="text-2xl font-bold tracking-tight text-white">
-            Chaves de IA (Principal + Reservas)
+    <div className="max-w-4xl mx-auto space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-slate-800/80 pb-4">
+        <div>
+          <h1 className="font-display text-2xl font-bold tracking-tight text-white">
+            Chaves de IA e Failover Automático
           </h1>
-          <p className="text-sm text-slate-400">
-            Configure 1 chave principal e até 2 chaves opcionais. Se uma atingir limite ou der erro 503, a análise continua na próxima chave sem perder nenhuma parte do vídeo.
+          <p className="text-sm text-slate-400 mt-1">
+            Configure até 3 chaves (Gemini, OpenRouter ou Groq). Ao trocar de modelo ou chave, nenhuma informação do vídeo é perdida.
           </p>
         </div>
 
@@ -160,15 +160,14 @@ export const AiKeysView: React.FC<AiKeysViewProps> = ({
           <button
             type="button"
             onClick={onNavigateToAnalyze}
-            className="px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs flex items-center gap-1.5 shrink-0 transition-colors"
+            className="px-4 py-2 rounded-md bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-semibold text-xs inline-flex items-center gap-1.5 shrink-0 transition-colors"
           >
-            <span>Ir para Round Test</span>
+            <span>Analisar Round</span>
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
         )}
       </div>
 
-      {/* 3 Clean Key Slots */}
       <div className="space-y-4">
         {slots.map((slot) => {
           const isPrimary = slot.id === 1;
@@ -178,17 +177,14 @@ export const AiKeysView: React.FC<AiKeysViewProps> = ({
           const hasStored = Boolean(slot.apiKey.trim());
 
           return (
-            <div
-              key={slot.id}
-              className="fd-surface rounded-xl p-5 space-y-4"
-            >
+            <div key={slot.id} className="fd-surface rounded-lg p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5">
-                  <span className="font-mono text-xs font-bold text-cyan-400">
+                <div className="flex items-center gap-2.5 text-sm">
+                  <span className="font-mono text-xs font-bold text-cyan-400 tabular-nums">
                     0{slot.id}
                   </span>
-                  <h2 className="text-sm font-semibold text-white">
-                    {isPrimary ? 'Chave Principal (Obrigatória)' : `Chave Reserva ${slot.id - 1} (Opcional)`}
+                  <h2 className="font-semibold text-white">
+                    {isPrimary ? 'Chave Principal' : `Chave Reserva ${slot.id - 1}`}
                   </h2>
                   <span className="text-slate-600">·</span>
                   <span className="text-xs font-mono text-slate-400">
@@ -210,7 +206,7 @@ export const AiKeysView: React.FC<AiKeysViewProps> = ({
                     </span>
                   )}
                   {status.state === 'idle' && !hasStored && (
-                    <span className="text-slate-500">Não preenchida</span>
+                    <span className="text-slate-500">Vazia</span>
                   )}
                 </div>
               </div>
@@ -222,7 +218,7 @@ export const AiKeysView: React.FC<AiKeysViewProps> = ({
                     value={slot.apiKey}
                     onChange={(e) => handleKeyInputChange(slot.id, e.target.value)}
                     placeholder="Cole uma chave Gemini (AIza...), OpenRouter (sk-or-...) ou Groq (gsk_...)"
-                    className="w-full bg-[#0b1120] border border-slate-700 rounded-lg pl-3.5 pr-10 py-2.5 text-xs text-slate-100 placeholder:text-slate-500 font-mono focus:outline-none focus:border-cyan-400"
+                    className="w-full bg-[#090d16] border border-slate-700/80 rounded-md pl-3.5 pr-10 py-2.5 text-xs text-slate-100 placeholder:text-slate-500 font-mono focus:outline-none focus:border-cyan-400"
                   />
                   <button
                     type="button"
@@ -242,7 +238,7 @@ export const AiKeysView: React.FC<AiKeysViewProps> = ({
                     onChange={(e) =>
                       handleProviderChange(slot.id, e.target.value as 'auto' | AiSlotProvider)
                     }
-                    className="w-full bg-[#0b1120] border border-slate-700 rounded-lg px-3 py-2.5 text-xs text-slate-200 focus:outline-none focus:border-cyan-400"
+                    className="w-full bg-[#090d16] border border-slate-700/80 rounded-md px-3 py-2.5 text-xs text-slate-200 focus:outline-none focus:border-cyan-400"
                   >
                     <option value="auto">Provedor: Automático</option>
                     <option value="gemini">Google Gemini</option>
@@ -258,7 +254,7 @@ export const AiKeysView: React.FC<AiKeysViewProps> = ({
                     <select
                       value={slot.preferredModel || 'auto'}
                       onChange={(e) => handlePreferredModelChange(slot.id, e.target.value)}
-                      className="bg-[#0b1120] border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] text-slate-300 focus:outline-none focus:border-cyan-400"
+                      className="bg-[#090d16] border border-slate-700/80 rounded-md px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-cyan-400"
                     >
                       {GEMINI_PRIORITY_OPTIONS.map((opt) => (
                         <option key={opt.id} value={opt.id}>
@@ -284,7 +280,7 @@ export const AiKeysView: React.FC<AiKeysViewProps> = ({
                   type="button"
                   disabled={isBusy || !slot.apiKey.trim()}
                   onClick={() => void handleValidateAndSave(slot.id)}
-                  className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-700 text-xs font-semibold text-white inline-flex items-center gap-1.5 transition-colors"
+                  className="px-4 py-2 rounded-md bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-700 text-xs font-semibold text-white inline-flex items-center gap-1.5 transition-colors"
                 >
                   {isBusy ? (
                     <>
@@ -304,12 +300,11 @@ export const AiKeysView: React.FC<AiKeysViewProps> = ({
         })}
       </div>
 
-      {/* Concise Links to Obtain Free Keys */}
-      <div className="fd-surface-inset rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-400">
+      <div className="fd-surface-inset rounded-lg p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-400">
         <span>
-          Dica para o Nacional: use chaves Gemini de 2 ou 3 contas Google diferentes, ou combine Gemini + OpenRouter gratuito.
+          Combine chaves Gemini de contas diferentes ou OpenRouter/Groq para alternância automática sem perder trechos.
         </span>
-        <div className="flex flex-wrap items-center gap-3 shrink-0 font-medium text-cyan-400">
+        <div className="flex flex-wrap items-center gap-4 shrink-0 font-medium text-cyan-400">
           <a
             href="https://aistudio.google.com/app/apikey"
             target="_blank"

@@ -23,6 +23,21 @@ export function normalizeCaptureMode(mode?: CaptureAnalysisMode): 'full_round' |
   return 'full_round';
 }
 
+export function normalizeMissionCode(raw: unknown): string {
+  const txt = String(raw || '').trim().toUpperCase();
+  const match = txt.match(/(?:^|\b)(?:M|MISS[AÃ]O|MISSION)\s*0?(\d{1,2})\b/);
+  if (match?.[1]) {
+    const num = Number(match[1]);
+    if (num >= 1 && num <= 15) return `M${String(num).padStart(2, '0')}`;
+  }
+  const bare = txt.match(/^\s*0?(\d{1,2})\s*$/);
+  if (bare?.[1]) {
+    const num = Number(bare[1]);
+    if (num >= 1 && num <= 15) return `M${String(num).padStart(2, '0')}`;
+  }
+  return txt;
+}
+
 export interface RouteCandidate {
   slotId: 1 | 2 | 3;
   provider: AiSlotProvider;
@@ -170,6 +185,8 @@ export interface SanitizedMissionDetection {
 }
 
 export interface SanitizedSegmentAnalysis {
+  robotActionsObserved?: string[];
+  matZonesAudit?: string;
   estimatedTotalScore: number;
   totalTimeFormatted: string;
   totalTimeSeconds: number;
@@ -262,7 +279,26 @@ export function mergeSegmentAnalyses(
       : 70;
   const finalSec = totalDurationSec > 0 ? Math.round(totalDurationSec) : 0;
 
+  const mergedActions: string[] = [];
+  for (const p of partResults) {
+    const acts = Array.isArray(p.sanitized?.robotActionsObserved) ? p.sanitized.robotActionsObserved : [];
+    for (const act of acts) {
+      const clean = String(act || '').trim();
+      if (clean && !mergedActions.includes(clean)) {
+        mergedActions.push(clean);
+      }
+    }
+  }
+
+  const mergedAudit = partResults
+    .map((p) => String(p.sanitized?.matZonesAudit || '').trim())
+    .filter(Boolean)
+    .join(' | ')
+    .slice(0, 700);
+
   return {
+    robotActionsObserved: mergedActions.slice(0, 18),
+    matZonesAudit: mergedAudit || undefined,
     estimatedTotalScore: totalScore,
     totalTimeFormatted: formatTimeMMSS(finalSec),
     totalTimeSeconds: finalSec,

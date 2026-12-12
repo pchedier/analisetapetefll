@@ -1,7 +1,7 @@
 import React from 'react';
 import { Cloud, CloudOff } from 'lucide-react';
 
-export type TabKey = 'analyze' | 'api' | 'history' | 'folders';
+export type TabKey = 'analyze' | 'history' | 'folders' | 'api';
 
 interface NavbarProps {
   activeTab: TabKey;
@@ -23,31 +23,31 @@ export const Navbar: React.FC<NavbarProps> = ({
   onCloudAction,
 }) => {
   const tabs: Array<{ key: TabKey; label: string; count?: number }> = [
-    { key: 'analyze', label: 'Round Test' },
-    { key: 'api', label: 'Chaves de IA', count: activeKeysCount },
+    { key: 'analyze', label: 'Analisar Round' },
     { key: 'history', label: 'Histórico', count: roundsCount },
-    { key: 'folders', label: 'Gabarito', count: missionsCount },
+    { key: 'folders', label: 'Regras e Gabarito', count: missionsCount },
+    { key: 'api', label: 'Chaves de IA', count: activeKeysCount },
   ];
 
   return (
-    <header className="sticky top-0 z-40 w-full bg-[#0b1120]/95 backdrop-blur-sm border-b border-slate-800">
-      <div className="max-w-6xl mx-auto px-3 sm:px-6 flex flex-wrap sm:flex-nowrap items-center justify-between sm:h-14 gap-x-3">
+    <header className="sticky top-0 z-40 w-full bg-[#090d16] border-b border-slate-800/80">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 flex flex-wrap sm:flex-nowrap items-center justify-between sm:h-14 gap-x-4">
         {/* Zone 1: Wordmark */}
         <button
           type="button"
           onClick={() => onSelectTab('analyze')}
-          className="order-1 h-12 sm:h-auto flex items-baseline gap-2 text-left shrink-0 focus:outline-none"
+          className="order-1 h-12 sm:h-auto flex items-baseline gap-2.5 text-left shrink-0 focus:outline-none"
         >
-          <span className="font-bold text-base tracking-tight text-white">
+          <span className="font-display font-bold text-[17px] tracking-tight text-white">
             FrancoDroid
           </span>
-          <span className="text-[11px] sm:text-xs font-mono text-slate-400">
+          <span className="text-[11px] font-mono font-medium uppercase tracking-widest text-slate-400">
             BIOGLOW
           </span>
         </button>
 
-        {/* Zone 2: Primary Navigation (4-col bar on mobile, centered row on sm+) */}
-        <nav className="order-3 sm:order-2 w-full sm:w-auto grid grid-cols-4 sm:flex items-center gap-1 sm:gap-2 border-t border-slate-800/70 sm:border-0 py-1.5 sm:py-0">
+        {/* Zone 2: Clean Underline Navigation */}
+        <nav className="order-3 sm:order-2 w-full sm:w-auto grid grid-cols-4 sm:flex items-center sm:h-14 gap-1 sm:gap-6 border-t border-slate-800/70 sm:border-0">
           {tabs.map((tab) => {
             const isActive = activeTab === tab.key;
             return (
@@ -55,16 +55,16 @@ export const Navbar: React.FC<NavbarProps> = ({
                 key={tab.key}
                 type="button"
                 onClick={() => onSelectTab(tab.key)}
-                className={`px-1.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 flex items-center justify-center gap-1 sm:gap-1.5 ${
+                className={`relative sm:h-full py-2.5 sm:py-0 px-1 text-[11px] sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 flex items-center justify-center gap-1.5 border-b-2 ${
                   isActive
-                    ? 'bg-slate-800 text-cyan-300 border border-slate-700'
-                    : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/50 border border-transparent'
+                    ? 'border-cyan-400 text-white'
+                    : 'border-transparent text-slate-400 hover:text-slate-100'
                 }`}
               >
                 <span className="truncate">{tab.label}</span>
                 {typeof tab.count === 'number' && tab.count > 0 && (
                   <span
-                    className={`font-mono text-[10px] sm:text-[11px] shrink-0 ${
+                    className={`font-mono text-[11px] ${
                       isActive ? 'text-cyan-400' : 'text-slate-500'
                     }`}
                   >
@@ -76,7 +76,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           })}
         </nav>
 
-        {/* Zone 3: Single Cloud Sync Action */}
+        {/* Zone 3: Single Cloud CTA */}
         <div className="order-2 sm:order-3 shrink-0">
           {onCloudAction && (
             <button
@@ -87,10 +87,10 @@ export const Navbar: React.FC<NavbarProps> = ({
                   ? `Nuvem ativa (${cloudUserEmail})`
                   : 'Conectar conta Google para salvar rounds na nuvem'
               }
-              className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-xs font-medium transition-colors whitespace-nowrap ${
                 cloudUserEmail
-                  ? 'bg-emerald-950/50 border-emerald-700/60 text-emerald-300 hover:bg-emerald-950/80'
-                  : 'bg-slate-800/80 border-slate-700 text-slate-200 hover:bg-slate-800'
+                  ? 'bg-emerald-950/40 border-emerald-700/50 text-emerald-300 hover:bg-emerald-950/70'
+                  : 'bg-[#111827] border-slate-700/80 text-slate-200 hover:border-slate-500'
               }`}
             >
               {cloudUserEmail ? (
@@ -98,9 +98,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               ) : (
                 <CloudOff className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               )}
-              <span>
-                {cloudUserEmail ? 'Nuvem Ativa' : 'Entrar Google'}
-              </span>
+              <span>{cloudUserEmail ? 'Nuvem ativa' : 'Conectar Google'}</span>
             </button>
           )}
         </div>

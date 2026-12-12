@@ -7,6 +7,7 @@ import {
   detectAiProviderFromKey,
   mergeSegmentAnalyses,
   normalizeCaptureMode,
+  normalizeMissionCode,
 } from './aiFailoverPlan';
 import {
   applyRulebookConsistencyChecks,
@@ -257,3 +258,13 @@ test('BIOGLOW spatial map, Full Round vs Execution rules, and consistency checks
   assert.equal(m15ExplicitCity.needsVerification, false);
   assert.match(m15ExplicitCity.ruleReference || '', /Cidade/i);
 });
+
+test('normalizeMissionCode handles shorthand, titles, and bare numbers cleanly', () => {
+  assert.equal(normalizeMissionCode('M01'), 'M01');
+  assert.equal(normalizeMissionCode('m1'), 'M01');
+  assert.equal(normalizeMissionCode('M04 - Folhas da Sorte'), 'M04');
+  assert.equal(normalizeMissionCode('Missão 8'), 'M08');
+  assert.equal(normalizeMissionCode('15'), 'M15');
+  assert.equal(normalizeMissionCode('GERAL'), 'GERAL');
+});
+

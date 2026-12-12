@@ -2,19 +2,29 @@
 
 @layer base {
   :root {
-    --bg-canvas: #0b1120;
+    --bg-canvas: #090d16;
     --bg-surface: #111827;
-    --bg-surface-alt: #0f172a;
-    --border-hairline: rgba(148, 163, 184, 0.16);
+    --bg-surface-alt: #0e1422;
+    --border-hairline: rgba(148, 163, 184, 0.15);
+    --text-primary: #f8fafc;
+    --text-muted: #94a3b8;
   }
 
+  html,
   body {
     background-color: var(--bg-canvas);
-    color: #f8fafc;
+    color: var(--text-primary);
     font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     letter-spacing: -0.01em;
+  }
+
+  h1,
+  h2,
+  .font-display {
+    font-family: "Outfit", "Plus Jakarta Sans", system-ui, sans-serif;
+    letter-spacing: -0.02em;
   }
 
   .font-mono {
@@ -23,7 +33,6 @@
   }
 }
 
-/* Structural single-elevation cards without glassmorphism blur bloat */
 .fd-surface {
   background-color: var(--bg-surface);
   border: 1px solid var(--border-hairline);
@@ -31,10 +40,9 @@
 
 .fd-surface-inset {
   background-color: var(--bg-surface-alt);
-  border: 1px solid rgba(148, 163, 184, 0.14);
+  border: 1px solid rgba(148, 163, 184, 0.12);
 }
 
-/* Subtle scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -48,4 +56,14 @@
 }
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(148, 163, 184, 0.38);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

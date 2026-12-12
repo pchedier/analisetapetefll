@@ -1,4 +1,4 @@
-import type { FolderMissionReference, ReferencePhotoItem } from '../components/FolderReferenceView';
+import type { AiTrainingExample, FolderMissionReference, MatDockConfig, ReferencePhotoItem, RulebookKnowledge } from '../types/fll';
 import { BIOGLOW_OFFICIAL_MISSIONS } from '../data/bioglowMissions';
 import {
   applyRulebookConsistencyChecks,
@@ -7,7 +7,6 @@ import {
   DEFAULT_MAT_DOCK_CONFIG,
 } from '../data/bioglowRulebook';
 import { parseFolderRelativePath } from '../utils/folderParser';
-import type { AiTrainingExample, MatDockConfig, RulebookKnowledge } from '../types/fll';
 import {
   AiKeySlot,
   AiSlotProvider,
@@ -18,6 +17,7 @@ import {
   formatTimeMMSS,
   mergeSegmentAnalyses,
   normalizeCaptureMode,
+  normalizeMissionCode,
   providerDisplayName,
   RouteCandidate,
   SanitizedMissionDetection,
@@ -1234,67 +1234,136 @@ async function extractVideoFramesViaServer(params: {
   }
 }
 
-async function stitchFramesIntoStoryboard(
-  frames: Array<{ timestampSec: number; base64Data: string }>,
-  cols = 3,
-  cellWidth = 360,
-  jpegQuality = 0.72
-): Promise<{ base64Data: string; timestamps: string[] }> {
-  const count = frames.length;
-  const rows = Math.max(1, Math.ceil(count / cols));
+interface PreparedServerSegmentInfo {
+  index: number;
+  startSec: number;
+  endSec: number;
+  hasVideoClip: boolean;
+  mp4SizeBytes: number;
+  keyframes: Array<{ timestampSec: number; base64Data: string }>;
+}
 
-  const loadedImgs = await Promise.all(
-    frames.map(
-      (f) =>
-        new Promise<{ img: HTMLImageElement; ts: string }>((resolve, reject) => {
-          const img = new Image();
-          img.onload = () => resolve({ img, ts: formatTimeMMSS(f.timestampSec) });
-          img.onerror = () => reject(new Error('Falha ao montar painel cronológico.'));
-          img.src = `data:image/jpeg;base64,${f.base64Data}`;
-        })
-    )
-  );
+async function prepareVideoOnServer(params: {
+  file: File;
+  trimStartSec?: number;
+  trimEndSec?: number;
+  fallbackDurationSec?: number;
+  captureMode: CaptureAnalysisMode;
+  signal?: AbortSignal;
+  onProgress: (percent: number, message: string) => void;
+}): Promise<{
+  sessionId: string;
+  durationSec: number;
+  segments: PreparedServerSegmentInfo[];
+}> {
+  const { file, trimStartSec = 0, trimEndSec = 0, fallbackDurationSec = 0, captureMode, signal, onProgress } = params;
+  const DIRECT_LIMIT_BYTES = 16 * 1024 * 1024;
+  const CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
 
-  const firstImg = loadedImgs[0]?.img;
-  const aspect = firstImg && firstImg.naturalWidth > 0 ? firstImg.naturalHeight / firstImg.naturalWidth : 9 / 16;
-  const cellHeight = Math.min(460, Math.max(120, Math.round(cellWidth * aspect)));
-
-  const canvas = document.createElement('canvas');
-  canvas.width = cols * cellWidth;
-  canvas.height = rows * cellHeight;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Canvas indisponível para montar painel.');
-
-  ctx.fillStyle = '#070b14';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-  const timestamps: string[] = [];
-  loadedImgs.forEach(({ img, ts }, idx) => {
-    const col = idx % cols;
-    const row = Math.floor(idx / cols);
-    const x = col * cellWidth;
-    const y = row * cellHeight;
-
-    ctx.drawImage(img, x, y, cellWidth, cellHeight);
-    ctx.strokeStyle = 'rgba(34, 211, 238, 0.5)';
-    ctx.lineWidth = 2;
-    ctx.strokeRect(x + 1, y + 1, cellWidth - 2, cellHeight - 2);
-
-    const badgeText = `#${idx + 1} ${ts}`;
-    ctx.font = 'bold 13px monospace';
-    const textW = ctx.measureText(badgeText).width;
-    ctx.fillStyle = 'rgba(2, 6, 23, 0.85)';
-    ctx.fillRect(x + 6, y + 6, textW + 14, 22);
-    ctx.fillStyle = '#67e8f9';
-    ctx.fillText(badgeText, x + 13, y + 21);
-    timestamps.push(ts);
-  });
-
-  const dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
-  return {
-    base64Data: dataUrl.split(';base64,')[1] || '',
-    timestamps,
+  const abortCheck = () => {
+    if (signal?.aborted) throw new Error('ABORTED');
   };
+
+  let response: Response;
+  const ctrl = new AbortController();
+  const relay = () => ctrl.abort();
+  signal?.addEventListener('abort', relay, { once: true });
+  const timeoutId = window.setTimeout(() => ctrl.abort(), 165000);
+
+  try {
+    if (file.size <= DIRECT_LIMIT_BYTES) {
+      onProgress(20, 'Preparando vídeo real + quadros HD no servidor FFmpeg...');
+      const fd = new FormData();
+      fd.append('media', file);
+      fd.append('trimStartSec', String(trimStartSec));
+      fd.append('trimEndSec', String(trimEndSec));
+      fd.append('fallbackDurationSec', String(fallbackDurationSec));
+      fd.append('captureMode', captureMode);
+      response = await fetch('./api/video/prepare-analysis', {
+        method: 'POST',
+        body: fd,
+        signal: ctrl.signal,
+      });
+    } else {
+      abortCheck();
+      onProgress(18, 'Preparando envio em partes seguras para o servidor FFmpeg...');
+      const initRes = await fetch('./api/ai/upload/init', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileName: file.name || 'video.mp4',
+          mimeType: file.type || 'video/mp4',
+        }),
+        signal: ctrl.signal,
+      });
+      const initJson = await initRes.json().catch(() => ({}));
+      if (!initRes.ok || !initJson?.uploadId) {
+        throw new Error(initJson?.error || 'Falha ao iniciar envio do vídeo para o servidor.');
+      }
+
+      const uploadId = String(initJson.uploadId);
+      const totalBytes = file.size;
+      let offset = 0;
+      while (offset < totalBytes) {
+        abortCheck();
+        const end = Math.min(totalBytes, offset + CHUNK_SIZE_BYTES);
+        const slice = file.slice(offset, end);
+        const pctSend = 18 + Math.round((offset / Math.max(1, totalBytes)) * 8);
+        const mbSent = Math.round((offset / (1024 * 1024)) * 10) / 10;
+        const mbTot = Math.round((totalBytes / (1024 * 1024)) * 10) / 10;
+        onProgress(pctSend, `Enviando vídeo ao servidor FFmpeg (${mbSent}/${mbTot} MB)...`);
+
+        const chunkFd = new FormData();
+        chunkFd.append('uploadId', uploadId);
+        chunkFd.append('chunk', slice, `chunk_${offset}.bin`);
+
+        const chunkRes = await fetch('./api/ai/upload/chunk', {
+          method: 'POST',
+          body: chunkFd,
+          signal: ctrl.signal,
+        });
+        const chunkJson = await chunkRes.json().catch(() => ({}));
+        if (!chunkRes.ok) {
+          throw new Error(chunkJson?.error || 'Falha ao enviar parte do vídeo para FFmpeg.');
+        }
+        offset = end;
+      }
+
+      onProgress(28, 'Gerando clipes MP4 + quadros em alta definição no FFmpeg...');
+      response = await fetch('./api/video/prepare-analysis', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          uploadId,
+          trimStartSec,
+          trimEndSec,
+          fallbackDurationSec,
+          captureMode,
+        }),
+        signal: ctrl.signal,
+      });
+    }
+
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data?.sessionId || !Array.isArray(data?.segments) || data.segments.length === 0) {
+      throw new Error(data?.error || `Falha ao preparar vídeo para análise (HTTP ${response.status}).`);
+    }
+
+    return {
+      sessionId: String(data.sessionId),
+      durationSec: Number(data.durationSec) || fallbackDurationSec || 30,
+      segments: data.segments,
+    };
+  } catch (err: any) {
+    if (signal?.aborted) throw new Error('ABORTED');
+    if (err?.name === 'AbortError') {
+      throw new Error('Tempo limite excedido ao preparar vídeo no servidor FFmpeg.');
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timeoutId);
+    signal?.removeEventListener('abort', relay);
+  }
 }
 
 async function stitchLabeledImagesIntoGrid(
@@ -1370,7 +1439,7 @@ function sanitizeSegmentOutput(
   const deduped = new Map<string, SanitizedMissionDetection>();
 
   for (const item of rawList) {
-    const code = String(item?.missionCode || '').trim().toUpperCase();
+    const code = normalizeMissionCode(item?.missionCode);
     if (!missionMap.has(code)) continue;
 
     const rawStatus = String(item?.status || '').toLowerCase();
@@ -1440,7 +1509,14 @@ function sanitizeSegmentOutput(
   const computedTotalScore = sanitizedMissions.reduce((sum, m) => sum + (Number(m.estimatedScore) || 0), 0);
   const totalTimeSeconds = Math.max(0, Math.min(300, Math.round(Number(rawParsed?.totalTimeSeconds) || 0)));
 
+  const robotActionsObserved = Array.isArray(rawParsed?.robotActionsObserved)
+    ? rawParsed.robotActionsObserved.map((s: any) => String(s || '').trim()).filter(Boolean).slice(0, 12)
+    : [];
+  const matZonesAudit = String(rawParsed?.matZonesAudit || '').trim() || undefined;
+
   return {
+    robotActionsObserved,
+    matZonesAudit,
     estimatedTotalScore: computedTotalScore,
     totalTimeFormatted: String(rawParsed?.totalTimeFormatted || '00:00'),
     totalTimeSeconds,
@@ -1671,7 +1747,7 @@ export async function analyzeMediaClientSide(params: {
       : BIOGLOW_OFFICIAL_MISSIONS;
   const allowedCodesList = activeMissions.map((m) => m.code.toUpperCase());
 
-  // Gabarito visual references: prioritize 1 highest-score/completa reference per mission across M01..M15
+  // Gabarito visual references: keep concise text list for all configured missions + up to 4 sharp individual reference photos (NEVER blurry mosaic grids!)
   const refImagesByMission: Array<{ missionCode: string; tierLabel: string; points: number; base64: string }> = [];
   const extraRefImages: Array<{ missionCode: string; tierLabel: string; points: number; base64: string }> = [];
   for (const code of Object.keys(references).sort()) {
@@ -1698,34 +1774,29 @@ export async function analyzeMediaClientSide(params: {
     }
   }
 
-  const refLimit = cleanedInformed.length > 0 ? 10 : 12;
-  const relevantRefImages = [...refImagesByMission, ...extraRefImages].slice(0, refLimit);
-  const hasGabarito = relevantRefImages.length > 0;
+  const allRefCandidates = [...refImagesByMission, ...extraRefImages];
+  const hasGabarito = allRefCandidates.length > 0;
+  // Attach at most 4 individual crisp Gabarito photos (full list stays as clear text so nothing overflows tokens)
+  const crispRefImages = allRefCandidates.slice(0, cleanedInformed.length > 0 ? 4 : 3);
   const referenceParts: any[] = [];
   if (hasGabarito) {
-    const refLabelsText = relevantRefImages
+    const refLabelsText = allRefCandidates
+      .slice(0, 18)
       .map((r) => `[GABARITO] ${r.missionCode} | Pasta: "${r.tierLabel}" | Pontos: ${r.points}`)
       .join('\n');
     referenceParts.push({
-      text: `FOTOS DE GABARITO DA EQUIPE (${relevantRefImages.length} missões):\n${refLabelsText}`,
+      text: `FOTOS DE GABARITO DA EQUIPE (${allRefCandidates.length} referências cadastradas):\n${refLabelsText}`,
     });
 
-    const normalizedRefs = relevantRefImages.map((r) => {
+    for (const r of crispRefImages) {
       let data = r.base64;
       if (data.includes(';base64,')) {
         data = data.split(';base64,')[1] || data;
       }
-      return { label: `${r.missionCode} (${r.points}pts)`, base64Data: data };
-    });
-
-    if (normalizedRefs.length === 1) {
-      referenceParts.push({ inlineData: { mimeType: 'image/jpeg', data: normalizedRefs[0].base64Data } });
-    } else {
-      // Pack up to 12 reference photos into ONE crisp ~220KB mosaic so API payloads NEVER overflow 413!
-      const refMosaicB64 = await stitchLabeledImagesIntoGrid(normalizedRefs, 4, 300, 0.68);
-      if (refMosaicB64) {
-        referenceParts.push({ inlineData: { mimeType: 'image/jpeg', data: refMosaicB64 } });
-      }
+      referenceParts.push({
+        text: `[REFERÊNCIA GABARITO] ${r.missionCode} (${r.tierLabel} = ${r.points} pts):`,
+      });
+      referenceParts.push({ inlineData: { mimeType: 'image/jpeg', data } });
     }
   }
 
@@ -1759,14 +1830,13 @@ export async function analyzeMediaClientSide(params: {
   const modeInstruction =
     normalizedMode === 'execution'
       ? `MODO EXECUÇÃO DO ROBÔ (SOMENTE O QUE O ROBÔ TOCOU OU MOVEU):
-Você está analisando APENAS as missões alteradas pela execução vista no vídeo.
-Compare QUADRO INICIAL (antes) vs PAINEL CRONOLÓGICO (#1..#N) vs QUADRO FINAL (depois) e identifique EXCLUSIVAMENTE as missões em que o robô ou seus anexos tocaram, moveram, entregaram, içaram ou acionaram o modelo.
-REGRA RÍGIDA DO MODO EXECUÇÃO: NÃO marque M10 (Aranha/Caracol intactos) ou outros modelos intactos que o robô NÃO tocou.`
+1. Observe primeiro em "robotActionsObserved" cada movimento do robô/anexos do início ao fim da mídia.
+2. Pontue EXCLUSIVAMENTE as missões em que o robô ou seus anexos tocaram, moveram, acionaram, entregaram ou alteraram peças no tapete (se tentou e falhou, registre com status "failed" e 0 pts).
+3. NÃO marque M10 (Aranha/Caracol intactos) ou outros modelos intactos que o robô NÃO tocou.`
       : `MODO ROUND COMPLETO (ANALISAR O TAPETE TODO — M01 A M15):
-Você está analisando o ROUND COMPLETO / MESA INTEIRA (por vídeo do round, passeio da câmera ou fotos de ângulos do tapete).
-Faça uma varredura completa das 4 regiões do tapete (Oeste, Centro/Árvore, Leste e Bases Intercambiáveis M13/M14/M15) e liste TODAS as missões visivelmente pontuadas no estado final da mesa!
-- Se o robô executou ações no vídeo, registre TODAS elas E também o estado pontuável de toda a mesa ao fim (incluindo M10 — Aranha + Caracol = 20 pts se ambos estiverem intactos na posição inicial e não houver interação contrária).
-- NÃO pare nas primeiras 1 ou 2 missões! Verifique região por região antes de fechar o JSON.`;
+1. Observe primeiro em "robotActionsObserved" tudo o que o robô fez (se houver vídeo em movimento).
+2. Audite em "matZonesAudit" as 4 regiões do tapete (Oeste/Esquerda, Centro/Árvore, Leste/Direita e Bases Intercambiáveis M13/M14/M15).
+3. Liste em "missionsDetected" TODAS as missões visivelmente pontuadas no estado final da mesa (incluindo M10 — Aranha + Caracol = 20 pts se intactos no centro). NÃO pare nas primeiras 1 ou 2 missões e NÃO zere em silêncio!`;
 
   const scopeInstruction =
     cleanedInformed.length > 0
@@ -1794,6 +1864,8 @@ Faça uma varredura completa das 4 regiões do tapete (Oeste, Centro/Árvore, Le
   const JSON_SCHEMA_HINT = `
 RESPONDA ESTRITAMENTE COM UM ÚNICO OBJETO JSON VÁLIDO (sem markdown) neste formato:
 {
+  "robotActionsObserved": ["ação 1 observada no tapete/vídeo", "ação 2..."],
+  "matZonesAudit": "Oeste: ... | Centro/Árvore: ... | Leste: ... | Bases M13-M15: ...",
   "estimatedTotalScore": number,
   "totalTimeFormatted": "MM:SS",
   "totalTimeSeconds": number,
@@ -1820,7 +1892,7 @@ RESPONDA ESTRITAMENTE COM UM ÚNICO OBJETO JSON VÁLIDO (sem markdown) neste for
 Árbitro oficial FIRST LEGO League (Temporada BIOGLOW).
 ${segmentNote ? `TRECHO / MÍDIA ANALISADA: ${segmentNote}\n` : ''}${alreadyDetectedSummary ? `CONTEXTO PRESERVADO DAS PARTES ANTERIORES (NÃO PERDER MISSÕES JÁ CONFIRMADAS — FOQUE EM COMPLETAR COM AS NOVAS OU MELHORAR EVIDÊNCIAS):\n${alreadyDetectedSummary}\n\n` : ''}${modeInstruction}
 ${scopeInstruction}
-${hasGabarito ? `GABARITO ATIVO (${relevantRefImages.length} fotos anexadas): compare com as fotos.` : 'Avalie estritamente pelo Livro de Regras oficial e Mapa de Posições abaixo.'}
+${hasGabarito ? `GABARITO ATIVO (${allRefCandidates.length} referências): compare com o estado final.` : 'Avalie estritamente pelo Livro de Regras oficial e Mapa de Posições abaixo.'}
 ${trainingPromptSection}
 ${rulebookRefereeSection}
 VALORES VÁLIDOS DE PONTUAÇÃO:
@@ -1831,6 +1903,7 @@ ${compactGuide}
 Árbitro FLL BIOGLOW (${normalizedMode === 'execution' ? 'EXECUÇÃO: só o que o robô tocou/moveu' : 'ROUND COMPLETO: tapete inteiro M01–M15 + M10 intacta'}).
 ${segmentNote ? `MÍDIA: ${segmentNote}\n` : ''}${alreadyDetectedSummary ? `JÁ DETECTADAS ANTES: ${alreadyDetectedSummary}\n` : ''}${scopeInstruction}
 Bases: M13=${effectiveDockConfig.m13}, M14=${effectiveDockConfig.m14}, M15=${effectiveDockConfig.m15}.
+Primeiro narre o que viu em "robotActionsObserved" e "matZonesAudit"; nunca devolva 0 pontos se houve ação ou missão pontuada.
 ${trainingPromptSection}
 REGRAS & PONTOS:
 ${compactGuide}
@@ -1882,11 +1955,11 @@ ${compactGuide}
     }
     if (entries.length === 0) return mediaParts;
     const cols = entries.length > 2 ? 2 : entries.length;
-    const cellW = entries.length > 4 ? 380 : 480;
-    const combinedB64 = await stitchLabeledImagesIntoGrid(entries, cols, cellW, 0.66);
+    const cellW = entries.length > 4 ? 520 : 600;
+    const combinedB64 = await stitchLabeledImagesIntoGrid(entries, cols, cellW, 0.72);
     return [
       {
-        text: `PAINEL COMPACTO (${entries.map((e, idx) => `#${idx + 1}: ${e.label}`).join(' | ')}):`,
+        text: `PAINEL DE QUADROS HD (${entries.map((e, idx) => `#${idx + 1}: ${e.label}`).join(' | ')}):`,
       },
       { inlineData: { mimeType: 'image/jpeg', data: combinedB64 } },
     ];
@@ -1898,51 +1971,80 @@ ${compactGuide}
     promptText: string,
     skipReferences: boolean,
     ultraSlim = false,
-    slimPromptText?: string
+    slimPromptText?: string,
+    preparedVideo?: { sessionId: string; segmentIndex: number; hasVideoClip: boolean }
   ): Promise<any> => {
     const isGemma = candidate.model.startsWith('gemma-');
     const useSlimNow = ultraSlim;
     const compactRefs = skipReferences || useSlimNow ? [] : referenceParts;
     const compactTrain = skipReferences || useSlimNow ? [] : trainingParts;
-    const activeMedia = useSlimNow ? await packMediaPartsUltraSlim(mediaParts) : mediaParts;
     const activePrompt = useSlimNow && slimPromptText ? slimPromptText : promptText;
-
-    const buildBodyJson = (partsList: any[], promptStr: string) => {
-      const multimodalParts = [
-        ...partsList,
-        {
-          text: isGemma
-            ? `Árbitro FLL BIOGLOW. Códigos permitidos: [${allowedCodesList.join(', ')}].\n${promptStr}\n${JSON_SCHEMA_HINT}`
-            : promptStr,
-        },
-      ];
-      return JSON.stringify({
-        model: candidate.model,
-        useServerKey: !candidate.apiKey || candidate.apiKey === SERVER_GEMINI_KEY_TOKEN,
-        apiKey: !candidate.apiKey || candidate.apiKey === SERVER_GEMINI_KEY_TOKEN ? undefined : candidate.apiKey,
-        allowedCodesList,
-        captureMode: normalizedMode,
-        parts: multimodalParts,
-      });
-    };
-
-    let bodyJson = buildBodyJson([...compactRefs, ...compactTrain, { text: 'MÍDIA DO ROUND:' }, ...activeMedia], activePrompt);
-
-    // Pre-flight byte budget guard (never exceed 3.2 MB over any proxy/API!)
-    if (!useSlimNow && bodyJson.length > 3_200_000) {
-      const slimMedia = await packMediaPartsUltraSlim(mediaParts);
-      bodyJson = buildBodyJson(
-        [{ text: 'MÍDIA DO ROUND (compactada automaticamente):' }, ...slimMedia],
-        slimPromptText || activePrompt
-      );
-    }
 
     const ctrl = new AbortController();
     const abortRelay = () => ctrl.abort();
     signal?.addEventListener('abort', abortRelay, { once: true });
-    const timer = window.setTimeout(() => ctrl.abort(), 70000);
+    const timer = window.setTimeout(() => ctrl.abort(), 75000);
 
     try {
+      // VIDEO-NATIVE GEMINI PATH: sends REAL H.264 MP4 clip + Start/End HD frames (never blurry tile collages!)
+      if (preparedVideo && preparedVideo.sessionId && !useSlimNow && !isGemma) {
+        const res = await fetch('./api/ai/gemini/analyze-prepared-segment', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: ctrl.signal,
+          body: JSON.stringify({
+            sessionId: preparedVideo.sessionId,
+            segmentIndex: preparedVideo.segmentIndex,
+            model: candidate.model,
+            useServerKey: !candidate.apiKey || candidate.apiKey === SERVER_GEMINI_KEY_TOKEN,
+            apiKey: !candidate.apiKey || candidate.apiKey === SERVER_GEMINI_KEY_TOKEN ? undefined : candidate.apiKey,
+            allowedCodesList,
+            captureMode: normalizedMode,
+            promptText: activePrompt,
+            extraParts: [...compactRefs, ...compactTrain],
+          }),
+        });
+        window.clearTimeout(timer);
+        signal?.removeEventListener('abort', abortRelay);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const errObj: any = new Error(data?.error || `HTTP ${res.status}`);
+          errObj.status = data?.code || res.status;
+          throw errObj;
+        }
+        return data?.parsedData ?? {};
+      }
+
+      const activeMedia = useSlimNow ? await packMediaPartsUltraSlim(mediaParts) : mediaParts;
+      const buildBodyJson = (partsList: any[], promptStr: string) => {
+        const multimodalParts = [
+          ...partsList,
+          {
+            text: isGemma
+              ? `Árbitro FLL BIOGLOW. Códigos permitidos: [${allowedCodesList.join(', ')}].\n${promptStr}\n${JSON_SCHEMA_HINT}`
+              : promptStr,
+          },
+        ];
+        return JSON.stringify({
+          model: candidate.model,
+          useServerKey: !candidate.apiKey || candidate.apiKey === SERVER_GEMINI_KEY_TOKEN,
+          apiKey: !candidate.apiKey || candidate.apiKey === SERVER_GEMINI_KEY_TOKEN ? undefined : candidate.apiKey,
+          allowedCodesList,
+          captureMode: normalizedMode,
+          parts: multimodalParts,
+        });
+      };
+
+      let bodyJson = buildBodyJson([...compactRefs, ...compactTrain, { text: 'MÍDIA DO ROUND:' }, ...activeMedia], activePrompt);
+
+      if (!useSlimNow && bodyJson.length > 3_400_000) {
+        const slimMedia = await packMediaPartsUltraSlim(mediaParts);
+        bodyJson = buildBodyJson(
+          [{ text: 'MÍDIA DO ROUND (quadros HD):' }, ...slimMedia],
+          slimPromptText || activePrompt
+        );
+      }
+
       const res = await fetch('./api/ai/gemini/generate-part', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1964,7 +2066,7 @@ ${compactGuide}
       signal?.removeEventListener('abort', abortRelay);
       if (signal?.aborted) throw new Error('ABORTED');
       if (err?.name === 'AbortError') {
-        throw new Error(`Tempo limite (70s) no modelo ${candidate.model}`);
+        throw new Error(`Tempo limite (75s) no modelo ${candidate.model}`);
       }
       throw err;
     }
@@ -2129,7 +2231,8 @@ ${compactGuide}
     stepTitle: string,
     telemetryBase: AnalysisTelemetry,
     skipReferences = false,
-    slimPromptText?: string
+    slimPromptText?: string,
+    preparedVideo?: { sessionId: string; segmentIndex: number; hasVideoClip: boolean }
   ): Promise<{ parsedData: any; candidate: RouteCandidate }> => {
     const queue = buildFailoverRouteQueue({
       slots: activeSlots,
@@ -2148,7 +2251,7 @@ ${compactGuide}
 
     const invokeCandidate = (cand: RouteCandidate, skipRefs: boolean, ultraSlim: boolean) =>
       cand.provider === 'gemini'
-        ? executeGeminiCandidate(cand, mediaParts, promptText, skipRefs, ultraSlim, slimPromptText)
+        ? executeGeminiCandidate(cand, mediaParts, promptText, skipRefs, ultraSlim, slimPromptText, preparedVideo)
         : executeOpenAiCompatibleCandidate(cand, mediaParts, promptText, skipRefs, ultraSlim, slimPromptText);
 
     for (let i = 0; i < queue.length; i++) {
@@ -2350,8 +2453,8 @@ ${compactGuide}
     };
   }
 
-  // 2. VIDEO PATH (Optimized Storyboard Segmentation + Automatic Server FFmpeg Rescue + Checkpoints)
-  onProgress(16, 'Lendo duração e trecho selecionado...');
+  // 2. VIDEO PATH (Real MP4 Video Clips for Gemini + Crisp 960px Individual Keyframes for Fallback & Checkpoints)
+  onProgress(14, 'Lendo duração e preparando vídeo...');
   const browserProbedDur = params.videoDuration > 0 ? params.videoDuration : await probeBrowserVideoDuration(mediaFile);
   let totalDur = Math.max(2, browserProbedDur || 30);
   let trimStart = Math.max(0, Math.min(params.trimStartSec ?? 0, totalDur - 1));
@@ -2433,93 +2536,14 @@ ${compactGuide}
     writeCheckpointToStorage(rec);
   };
 
-  const applyServerExtractedFrames = (serverRes: {
-    durationSec: number;
-    segments: Array<{ index: number; startSec: number; endSec: number; frames: Array<{ timestampSec: number; base64Data: string }> }>;
-  }) => {
-    totalDur = Math.max(2, serverRes.durationSec || totalDur);
-    const updatedCtx = buildVideoContextForDuration(totalDur);
-    trimStart = updatedCtx.tStart;
-    trimEnd = updatedCtx.tEnd;
-    segments = updatedCtx.segs;
-    checkpointKey = updatedCtx.ckKey;
-    if (params.resetCheckpoint) {
-      deleteCheckpointFromStorage(checkpointKey);
-    }
-    hydrateCheckpoint(checkpointKey, segments.length);
+  // Prepare real MP4 clips + 960px keyframes on backend FFmpeg when available (so Gemini watches actual motion!)
+  let preparedSessionId = '';
+  const preparedSegMeta = new Map<number, PreparedServerSegmentInfo>();
 
-    const frameCountNow = segments.length === 1 ? 12 : 8;
-    for (const sSeg of serverRes.segments) {
-      if (sSeg.frames && sSeg.frames.length > 0) {
-        const fKey = `${checkpointKey}|hd4|${sSeg.index}|${frameCountNow}`;
-        memoryFrameCache.set(fKey, sSeg.frames);
-      }
-    }
-  };
-
-  // Pre-extract all uncached segment frames in ONE video decoder load (or seamlessly via server FFmpeg!)
-  let isSingleSegment = segments.length === 1;
-  let partFrameCount = isSingleSegment ? 12 : 8;
-  const partCols = 4;
-  let partCellWidth = isSingleSegment ? 380 : 340;
-  let partStoryboardQuality = isSingleSegment ? 0.76 : 0.72;
-  let partTargetWidth = isSingleSegment ? 760 : 660;
-  let partJpegQuality = isSingleSegment ? 0.78 : 0.72;
-
-  const missingExtractTasks = segments
-    .filter((seg) => !completedMap.has(seg.index))
-    .map((seg) => ({
-      key: `${checkpointKey}|hd4|${seg.index}|${partFrameCount}`,
-      startSec: seg.startSec,
-      endSec: seg.endSec,
-      targetFrames: partFrameCount,
-    }))
-    .filter((t) => {
-      const cachedF = memoryFrameCache.get(t.key);
-      return !cachedF || cachedF.length === 0;
-    });
-
-  if (missingExtractTasks.length > 0) {
-    let needsServerFfmpeg = browserProbedDur <= 0 && health.hasServer;
-    if (!needsServerFfmpeg) {
-      try {
-        const batchFrames = await extractVideoSegmentKeyframesBatch(
-          mediaFile,
-          missingExtractTasks,
-          signal,
-          partTargetWidth,
-          partJpegQuality,
-          (taskIdx, totalTasks) => {
-            const pct = 18 + Math.round(((taskIdx + 0.5) / Math.max(1, totalTasks)) * 14);
-            onProgress(
-              pct,
-              totalTasks === 1
-                ? `Extraindo ${partFrameCount} quadros HD...`
-                : `Preparando quadros da Parte ${taskIdx + 1}/${totalTasks}...`,
-              {
-                currentPart: taskIdx + 1,
-                totalParts: segments.length,
-                completedParts: completedMap.size,
-              }
-            );
-          }
-        );
-        batchFrames.forEach((fList, fKey) => {
-          if (fList.length > 0) memoryFrameCache.set(fKey, fList);
-        });
-      } catch (browserDecodeErr: any) {
-        if (signal?.aborted || String(browserDecodeErr?.message || '') === 'ABORTED') {
-          throw new Error('ABORTED');
-        }
-        if (!health.hasServer) {
-          throw browserDecodeErr;
-        }
-        needsServerFfmpeg = true;
-      }
-    }
-
-    if (needsServerFfmpeg) {
-      const serverExtracted = await extractVideoFramesViaServer({
+  const hasPendingWork = segments.some((seg) => !completedMap.has(seg.index));
+  if (hasPendingWork && health.hasServer) {
+    try {
+      const prepared = await prepareVideoOnServer({
         file: mediaFile,
         trimStartSec: params.trimStartSec ?? 0,
         trimEndSec: params.trimEndSec ?? 0,
@@ -2533,28 +2557,113 @@ ${compactGuide}
             completedParts: completedMap.size,
           }),
       });
-      applyServerExtractedFrames(serverExtracted);
-      isSingleSegment = segments.length === 1;
-      partFrameCount = isSingleSegment ? 12 : 8;
-      partCellWidth = isSingleSegment ? 380 : 340;
-      partStoryboardQuality = isSingleSegment ? 0.76 : 0.72;
-      partTargetWidth = isSingleSegment ? 760 : 660;
-      partJpegQuality = isSingleSegment ? 0.78 : 0.72;
+      preparedSessionId = prepared.sessionId;
+      totalDur = Math.max(2, prepared.durationSec || totalDur);
+      const updatedCtx = buildVideoContextForDuration(totalDur);
+      trimStart = updatedCtx.tStart;
+      trimEnd = updatedCtx.tEnd;
+      segments = updatedCtx.segs;
+      checkpointKey = updatedCtx.ckKey;
+      if (params.resetCheckpoint) {
+        deleteCheckpointFromStorage(checkpointKey);
+      }
+      hydrateCheckpoint(checkpointKey, segments.length);
+
+      for (const pSeg of prepared.segments) {
+        preparedSegMeta.set(pSeg.index, pSeg);
+        if (pSeg.keyframes && pSeg.keyframes.length > 0) {
+          memoryFrameCache.set(`${checkpointKey}|kf960|${pSeg.index}`, pSeg.keyframes);
+        }
+      }
+    } catch (prepErr: any) {
+      if (signal?.aborted || String(prepErr?.message || '') === 'ABORTED') {
+        throw new Error('ABORTED');
+      }
+      console.warn('[FrancoDroid AI] Aviso ao preparar MP4 no servidor, usando extração direta de quadros HD:', prepErr?.message);
     }
   }
+
+  // Extract 6 crisp individual 960px frames only if no server prepared keyframes exist (e.g. static site mode)
+  const fallbackFrameCount = 6;
+  const missingStaticTasks = segments
+    .filter((seg) => !completedMap.has(seg.index) && !preparedSegMeta.has(seg.index))
+    .map((seg) => ({
+      key: `${checkpointKey}|kf960|${seg.index}`,
+      startSec: seg.startSec,
+      endSec: seg.endSec,
+      targetFrames: fallbackFrameCount,
+    }))
+    .filter((t) => {
+      const cachedF = memoryFrameCache.get(t.key);
+      return !cachedF || cachedF.length === 0;
+    });
+
+  if (missingStaticTasks.length > 0) {
+    try {
+      const batchFrames = await extractVideoSegmentKeyframesBatch(
+        mediaFile,
+        missingStaticTasks,
+        signal,
+        960,
+        0.82,
+        (taskIdx, totalTasks) => {
+          const pct = 18 + Math.round(((taskIdx + 0.5) / Math.max(1, totalTasks)) * 14);
+          onProgress(
+            pct,
+            totalTasks === 1
+              ? `Extraindo ${fallbackFrameCount} quadros HD (960px)...`
+              : `Preparando quadros HD da Parte ${taskIdx + 1}/${totalTasks}...`,
+            {
+              currentPart: taskIdx + 1,
+              totalParts: segments.length,
+              completedParts: completedMap.size,
+            }
+          );
+        }
+      );
+      batchFrames.forEach((fList, fKey) => {
+        if (fList.length > 0) memoryFrameCache.set(fKey, fList);
+      });
+    } catch (browserDecodeErr: any) {
+      if (signal?.aborted || String(browserDecodeErr?.message || '') === 'ABORTED') {
+        throw new Error('ABORTED');
+      }
+      if (!health.hasServer) throw browserDecodeErr;
+      const rescued = await extractVideoFramesViaServer({
+        file: mediaFile,
+        trimStartSec: params.trimStartSec ?? 0,
+        trimEndSec: params.trimEndSec ?? 0,
+        fallbackDurationSec: browserProbedDur,
+        captureMode: normalizedMode,
+        signal,
+        onProgress: (pct, msg) =>
+          onProgress(pct, msg, {
+            currentPart: 1,
+            totalParts: segments.length,
+            completedParts: completedMap.size,
+          }),
+      });
+      for (const sSeg of rescued.segments) {
+        if (sSeg.frames?.length > 0) {
+          memoryFrameCache.set(`${checkpointKey}|kf960|${sSeg.index}`, sSeg.frames);
+        }
+      }
+    }
+  }
+
+  const isSingleSegment = segments.length === 1;
 
   for (let i = 0; i < segments.length; i++) {
     if (signal?.aborted) throw new Error('ABORTED');
     const seg = segments[i];
 
-    // Re-use already completed segment cleanly from checkpoint!
     const cached = completedMap.get(seg.index);
     if (cached) {
       resumedCount++;
       lastUsedLabel = cached.successfulModel || lastUsedLabel;
       onProgress(
         32 + Math.round(((i + 1) / segments.length) * 62),
-        `Parte ${i + 1}/${segments.length} já salva — pulando sem refazer...`,
+        `Parte ${i + 1}/${segments.length} já salva — retomando sem refazer...`,
         {
           currentPart: i + 1,
           totalParts: segments.length,
@@ -2572,74 +2681,31 @@ ${compactGuide}
 
     const label = `${formatTimeMMSS(seg.startSec)}–${formatTimeMMSS(seg.endSec)}`;
     const basePct = 32 + Math.round((i / segments.length) * 60);
-    const isSingle = isSingleSegment;
     const isLastSeg = i === segments.length - 1;
 
-    const frameCount = partFrameCount;
-    const cols = partCols;
-    const cellWidth = partCellWidth;
-    const frameKey = `${checkpointKey}|hd4|${seg.index}|${frameCount}`;
-
-    let frames = memoryFrameCache.get(frameKey);
+    const pMeta = preparedSegMeta.get(seg.index);
+    const frameKey = `${checkpointKey}|kf960|${seg.index}`;
+    let frames = pMeta?.keyframes || memoryFrameCache.get(frameKey);
     if (!frames || frames.length === 0) {
-      try {
-        frames = await extractVideoSegmentKeyframes(
-          mediaFile,
-          seg.startSec,
-          seg.endSec,
-          frameCount,
-          signal,
-          partTargetWidth,
-          partJpegQuality
-        );
-      } catch (segDecodeErr: any) {
-        if (signal?.aborted || String(segDecodeErr?.message || '') === 'ABORTED' || !health.hasServer) {
-          throw segDecodeErr;
-        }
-        const singleRescue = await extractVideoFramesViaServer({
-          file: mediaFile,
-          trimStartSec: seg.startSec,
-          trimEndSec: seg.endSec,
-          fallbackDurationSec: totalDur,
-          captureMode: normalizedMode,
-          signal,
-          onProgress: (pct, msg) => onProgress(pct, msg, { currentPart: i + 1, totalParts: segments.length }),
-        });
-        frames = singleRescue.segments.flatMap((s) => s.frames);
-        if (!frames || frames.length === 0) throw segDecodeErr;
-      }
+      frames = await extractVideoSegmentKeyframes(mediaFile, seg.startSec, seg.endSec, 6, signal, 960, 0.82);
       memoryFrameCache.set(frameKey, frames);
     }
 
-    const storyboard = await stitchFramesIntoStoryboard(frames, cols, cellWidth, partStoryboardQuality);
-    const firstFrame = frames[0];
-    const lastFrame = frames[frames.length - 1];
+    // Build crisp individual chronological keyframes (NEVER tiny 340px mosaic collages!)
     const frameParts: any[] = [];
-
-    if (firstFrame?.base64Data) {
+    frames.slice(0, 6).forEach((kf, kfIdx, arr) => {
+      const role =
+        kfIdx === 0
+          ? 'INÍCIO DO TRECHO'
+          : kfIdx === arr.length - 1
+          ? 'FIM DO TRECHO (estado final visível)'
+          : `INSTANTE #${kfIdx + 1}`;
       frameParts.push({
-        text: `1) QUADRO INICIAL DO TRECHO (${formatTimeMMSS(firstFrame.timestampSec)}) — Estado ANTES deste trecho:`,
+        text: `${role} (${formatTimeMMSS(kf.timestampSec)}):`,
       });
-      frameParts.push({ inlineData: { mimeType: 'image/jpeg', data: firstFrame.base64Data } });
-    }
-
-    frameParts.push({
-      text: `2) PAINEL CRONOLÓGICO DE ${frames.length} QUADROS (${storyboard.timestamps.join(' -> ')}):`,
+      frameParts.push({ inlineData: { mimeType: 'image/jpeg', data: kf.base64Data } });
     });
-    frameParts.push({ inlineData: { mimeType: 'image/jpeg', data: storyboard.base64Data } });
 
-    if (lastFrame?.base64Data) {
-      frameParts.push({
-        text: `3) QUADRO FINAL EM ALTA DEFINIÇÃO (${formatTimeMMSS(lastFrame.timestampSec)}) — ${
-          normalizedMode === 'full_round'
-            ? 'Inspecione TODAS as missões visíveis no tapete inteiro neste estado final:'
-            : 'Compare o que o robô alterou entre o início e este quadro final:'
-        }`,
-      });
-      frameParts.push({ inlineData: { mimeType: 'image/jpeg', data: lastFrame.base64Data } });
-    }
-
-    // Preserve prior confirmed missions across segments/model swaps so nothing is lost when providers change
     const priorSummaryMap = new Map<string, number>();
     for (const prevSeg of partResults) {
       for (const m of prevSeg.sanitized.missionsDetected) {
@@ -2657,30 +2723,36 @@ ${compactGuide}
 
     const segmentDesc =
       normalizedMode === 'full_round'
-        ? isSingle
-          ? `Round completo (${label}). Compare QUADRO INICIAL, PAINEL CRONOLÓGICO #1..#${frames.length} e QUADRO FINAL cobrindo todo o tapete.`
+        ? isSingleSegment
+          ? `Round completo (${label}). Analise o vídeo/quadros HD do início ao fim e audite todo o tapete.`
           : isLastSeg
           ? `Parte FINAL ${i + 1}/${segments.length} (${label}). Registre ações finais E audite todo o tapete visível (M01–M15).`
           : `Parte ${i + 1}/${segments.length} (${label}). Liste TODAS as missões vistas ou concluídas neste trecho.`
-        : isSingle
-        ? `Execução (${label}). Liste EXCLUSIVAMENTE o que o robô tocou/moveu comparando início vs fim.`
+        : isSingleSegment
+        ? `Execução (${label}). Liste EXCLUSIVAMENTE as missões que o robô tocou/moveu comparando início vs movimento vs fim.`
         : `Parte ${i + 1}/${segments.length} (${label}) da execução. Liste EXCLUSIVAMENTE as missões tocadas ou movidas pelo robô neste trecho.`;
 
     const promptText = buildPrompt(segmentDesc, alreadyDetectedSummary);
 
     try {
+      const preparedVideoRef =
+        preparedSessionId && pMeta?.hasVideoClip
+          ? { sessionId: preparedSessionId, segmentIndex: seg.index, hasVideoClip: true }
+          : undefined;
+
       const { parsedData, candidate } = await executeWithZeroLossFailover(
         frameParts,
         promptText,
         basePct + 4,
-        isSingle ? `Analisando (${label})` : `Parte ${i + 1}/${segments.length} (${label})`,
+        isSingleSegment ? `Analisando vídeo (${label})` : `Parte ${i + 1}/${segments.length} (${label})`,
         {
           currentPart: i + 1,
           totalParts: segments.length,
           completedParts: completedMap.size,
         },
         false,
-        buildSlimPrompt(segmentDesc, alreadyDetectedSummary)
+        buildSlimPrompt(segmentDesc, alreadyDetectedSummary),
+        preparedVideoRef
       );
 
       const sanitized = sanitizeSegmentOutput(
@@ -2741,7 +2813,7 @@ ${compactGuide}
       ? merged.modelsUsedHistory
       : lastUsedLabel
       ? [lastUsedLabel]
-      : ['multi-key-storyboard'];
+      : ['video-native-gemini'];
 
   return {
     ...merged,
