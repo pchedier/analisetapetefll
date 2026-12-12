@@ -16,7 +16,12 @@ export interface VideoSegmentWindow {
   spanSec: number;
 }
 
-export type CaptureAnalysisMode = 'robot_action' | 'final_mat';
+export type CaptureAnalysisMode = 'full_round' | 'execution' | 'robot_action' | 'final_mat';
+
+export function normalizeCaptureMode(mode?: CaptureAnalysisMode): 'full_round' | 'execution' {
+  if (mode === 'execution' || mode === 'robot_action') return 'execution';
+  return 'full_round';
+}
 
 export interface RouteCandidate {
   slotId: 1 | 2 | 3;
@@ -48,7 +53,7 @@ export function formatTimeMMSS(sec: number): string {
 
 /**
  * Computes optimal non-heavy segments for long FLL videos within a chosen trim window.
- * Keeps each API call lightweight (~1 JPEG storyboard grid) so free tiers don't choke with 503/413.
+ * Both "Round Completo" and "Execução" cover the full chosen window so nothing is skipped!
  */
 export function computeVideoSegments(params: {
   totalDurationSec: number;
@@ -66,7 +71,7 @@ export function computeVideoSegments(params: {
   const clampedEnd = Math.min(safeTotal, Math.max(clampedStart + 1, rawEnd));
   const windowDur = clampedEnd - clampedStart;
 
-  // "Final Mat Result" mode from a video only needs the closing state of the chosen window (up to last 14s)
+  // Legacy 'final_mat' keeps tail-window compatibility only if explicitly called
   if (params.captureMode === 'final_mat') {
     const focusStart = windowDur > 14 ? Math.max(clampedStart, clampedEnd - 14) : clampedStart;
     return [
@@ -79,18 +84,11 @@ export function computeVideoSegments(params: {
     ];
   }
 
-  // "Robot Running" mode: keep each chunk ~48-55s max so 60s-180s runs split cleanly
-  let partCount = 1;
-  if (windowDur > 165) {
-    partCount = 4;
-  } else if (windowDur > 110) {
-    partCount = 3;
-  } else if (windowDur > 55) {
-    partCount = 2;
-  }
+  // Split any video > 45s into lean ~42s parts (up to 8 parts for 5m+ videos) so >1m videos never exceed payloads or time out
+  const partCount = windowDur <= 45 ? 1 : Math.min(8, Math.ceil(windowDur / 42));
 
   const segLen = windowDur / partCount;
-  const overlapSec = partCount > 1 ? 1.8 : 0;
+  const overlapSec = partCount > 1 ? 2.0 : 0;
   const segments: VideoSegmentWindow[] = [];
 
   for (let i = 0; i < partCount; i++) {
@@ -187,7 +185,7 @@ export interface SanitizedSegmentAnalysis {
 
 /**
  * Merges completed segments into one unified FLL score sheet without duplicating scores
- * or dropping missions observed in earlier segments.
+ * or dropping missions observed in earlier segments—even across different AI models/providers.
  */
 export function mergeSegmentAnalyses(
   partResults: Array<{ startSec: number; endSec: number; successfulModel?: string; sanitized: SanitizedSegmentAnalysis }>,
@@ -196,8 +194,13 @@ export function mergeSegmentAnalyses(
   trainingRulesApplied: number
 ) {
   const mergedMap = new Map<string, SanitizedMissionDetection>();
+  const modelsUsedHistory: string[] = [];
 
-  partResults.forEach(({ startSec, endSec, sanitized }, idx) => {
+  partResults.forEach(({ startSec, endSec, successfulModel, sanitized }, idx) => {
+    if (successfulModel && !modelsUsedHistory.includes(successfulModel)) {
+      modelsUsedHistory.push(successfulModel);
+    }
+
     const tag =
       partResults.length > 1
         ? `[Parte ${idx + 1}: ${formatTimeMMSS(startSec)}–${formatTimeMMSS(endSec)}]`
@@ -284,6 +287,7 @@ export function mergeSegmentAnalyses(
     usedGabarito: hasGabarito,
     trainingRulesApplied,
     partsAnalyzed: partResults.length,
+    modelsUsedHistory,
     gabaritoWarning: hasGabarito
       ? undefined
       : 'Análise feita pelo Livro de Regras BIOGLOW (sem fotos de gabarito). Confira antes de salvar.',

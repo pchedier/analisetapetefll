@@ -6,9 +6,11 @@ import {
   computeVideoSegments,
   detectAiProviderFromKey,
   mergeSegmentAnalyses,
+  normalizeCaptureMode,
 } from './aiFailoverPlan';
 import {
   applyRulebookConsistencyChecks,
+  BIOGLOW_MAT_SPATIAL_MAP,
   buildRulebookRefereePromptSection,
   DEFAULT_BIOGLOW_RULEBOOK,
 } from '../data/bioglowRulebook';
@@ -20,45 +22,61 @@ test('detectAiProviderFromKey accurately identifies Gemini, Groq, and OpenRouter
   assert.equal(detectAiProviderFromKey('unknown-key-format'), 'gemini');
 });
 
-test('computeVideoSegments optimizes windows across robot_action and final_mat modes', () => {
-  // Short clip <= 55s stays 1 part
+test('normalizeCaptureMode maps legacy and current mode keys cleanly', () => {
+  assert.equal(normalizeCaptureMode('full_round'), 'full_round');
+  assert.equal(normalizeCaptureMode('final_mat'), 'full_round');
+  assert.equal(normalizeCaptureMode('execution'), 'execution');
+  assert.equal(normalizeCaptureMode('robot_action'), 'execution');
+});
+
+test('computeVideoSegments covers full >1-minute videos cleanly in lean chunks across full_round and execution', () => {
+  // Short clip <= 45s stays 1 part
   const shortRun = computeVideoSegments({
     totalDurationSec: 45,
-    captureMode: 'robot_action',
+    captureMode: 'execution',
   });
   assert.equal(shortRun.length, 1);
   assert.equal(shortRun[0].startSec, 0);
   assert.equal(shortRun[0].endSec, 45);
 
-  // 2-minute FLL round splits into 3 lightweight parts with overlap
-  const twoMinRun = computeVideoSegments({
-    totalDurationSec: 120,
-    captureMode: 'robot_action',
+  // 75s (>1 min) video splits cleanly into 2 parts
+  const seventyFiveSec = computeVideoSegments({
+    totalDurationSec: 75,
+    captureMode: 'full_round',
   });
-  assert.equal(twoMinRun.length, 3);
-  assert.equal(twoMinRun[0].startSec, 0);
-  assert.equal(twoMinRun[2].endSec, 120);
-  assert.ok(twoMinRun[1].startSec < twoMinRun[0].endSec, 'expected small overlap between parts');
+  assert.equal(seventyFiveSec.length, 2);
+  assert.equal(seventyFiveSec[0].startSec, 0);
+  assert.equal(seventyFiveSec[1].endSec, 75);
+  assert.ok(seventyFiveSec[1].startSec < seventyFiveSec[0].endSec, 'expected overlap');
+
+  // 2m30s (150s) official round splits into 4 lean parts covering entire round
+  const fullRound150 = computeVideoSegments({
+    totalDurationSec: 150,
+    captureMode: 'full_round',
+  });
+  assert.equal(fullRound150.length, 4);
+  assert.equal(fullRound150[0].startSec, 0);
+  assert.equal(fullRound150[3].endSec, 150);
+
+  // 4-minute long practice video (240s) splits into 6 parts so no chunk exceeds ~42s
+  const fourMinVideo = computeVideoSegments({
+    totalDurationSec: 240,
+    captureMode: 'execution',
+  });
+  assert.equal(fourMinVideo.length, 6);
+  assert.equal(fourMinVideo[0].startSec, 0);
+  assert.equal(fourMinVideo[5].endSec, 240);
 
   // Instant trim window narrows segments cleanly without re-encoding
   const trimmedRun = computeVideoSegments({
     totalDurationSec: 150,
     trimStartSec: 40,
     trimEndSec: 80,
-    captureMode: 'robot_action',
+    captureMode: 'execution',
   });
   assert.equal(trimmedRun.length, 1);
   assert.equal(trimmedRun[0].startSec, 40);
   assert.equal(trimmedRun[0].endSec, 80);
-
-  // Final mat mode from a 120s video focuses only on closing 14s
-  const finalOnly = computeVideoSegments({
-    totalDurationSec: 120,
-    captureMode: 'final_mat',
-  });
-  assert.equal(finalOnly.length, 1);
-  assert.equal(finalOnly[0].startSec, 106);
-  assert.equal(finalOnly[0].endSec, 120);
 });
 
 test('buildFailoverRouteQueue keeps sticky working route first and pushes cooled-down routes behind backups', () => {
@@ -91,12 +109,13 @@ test('buildFailoverRouteQueue keeps sticky working route first and pushes cooled
   assert.equal(queue[4].slotId, 1);
 });
 
-test('mergeSegmentAnalyses deduplicates overlapping missions, sums total, and keeps verification flags', () => {
+test('mergeSegmentAnalyses preserves missions & tracks modelsUsedHistory when swapping providers mid-round', () => {
   const merged = mergeSegmentAnalyses(
     [
       {
         startSec: 0,
         endSec: 45,
+        successfulModel: 'Chave 1 (gemini:gemini-3.5-flash)',
         sanitized: {
           estimatedTotalScore: 50,
           totalTimeFormatted: '00:45',
@@ -126,8 +145,9 @@ test('mergeSegmentAnalyses deduplicates overlapping missions, sums total, and ke
         },
       },
       {
-        startSec: 43.2,
+        startSec: 43,
         endSec: 90,
+        successfulModel: 'Chave 2 (openrouter:qwen/qwen2.5-vl-72b-instruct:free)',
         sanitized: {
           estimatedTotalScore: 60,
           totalTimeFormatted: '01:30',
@@ -173,48 +193,58 @@ test('mergeSegmentAnalyses deduplicates overlapping missions, sums total, and ke
   assert.equal(m08?.needsVerification, true);
   assert.match(m08?.verificationQuestion || '', /tapete/i);
   assert.equal(merged.partsAnalyzed, 2);
+  assert.deepEqual(merged.modelsUsedHistory, [
+    'Chave 1 (gemini:gemini-3.5-flash)',
+    'Chave 2 (openrouter:qwen/qwen2.5-vl-72b-instruct:free)',
+  ]);
 });
 
-test('BIOGLOW rulebook prompt injection and consistency checks catch solo M07, M14 floor-touch, and M15 docks', () => {
-  const prompt = buildRulebookRefereePromptSection(
+test('BIOGLOW spatial map, Full Round vs Execution rules, and consistency checks behave strictly', () => {
+  assert.match(BIOGLOW_MAT_SPATIAL_MAP, /OESTE/i);
+  assert.match(BIOGLOW_MAT_SPATIAL_MAP, /BASES INTERCAMBIÁVEIS/i);
+
+  const fullRoundPrompt = buildRulebookRefereePromptSection(
     DEFAULT_BIOGLOW_RULEBOOK,
     { m13: 'mina', m14: 'fazenda', m15: 'cidade' },
-    ['M10', 'M13', 'M14', 'M15']
+    ['M10', 'M13', 'M14', 'M15'],
+    'full_round'
   );
-  assert.match(prompt, /M15.*CIDADE/i);
-  assert.match(prompt, /Claraboia totalmente instalada/i);
-  assert.match(prompt, /Estado Inicial/i);
-  assert.match(prompt, /needsVerification/i);
+  assert.match(fullRoundPrompt, /ROUND COMPLETO/i);
+  assert.match(fullRoundPrompt, /M15.*CIDADE/i);
+  assert.match(fullRoundPrompt, /MAPA DE POSIÇÕES/i);
+  assert.match(fullRoundPrompt, /needsVerification/i);
 
-  const m07Solo = applyRulebookConsistencyChecks(
-    {
-      missionCode: 'M07',
-      estimatedScore: 30,
-      evidenceDescription: 'Fungo estendido na mesa da equipe',
-    },
-    { m13: 'auto', m14: 'auto', m15: 'auto' }
+  const execPrompt = buildRulebookRefereePromptSection(
+    DEFAULT_BIOGLOW_RULEBOOK,
+    { m13: 'mina', m14: 'fazenda', m15: 'cidade' },
+    ['M10', 'M13', 'M14', 'M15'],
+    'execution'
   );
-  assert.equal(m07Solo.needsVerification, true);
+  assert.match(execPrompt, /MODO EXECUÇÃO/i);
+  assert.match(execPrompt, /NÃO inclua missões intocadas.*M10/i);
 
-  const m14Ambiguous = applyRulebookConsistencyChecks(
+  // Untouched M10 flagged in execution mode, accepted cleanly when intact in full_round mode
+  const m10InExec = applyRulebookConsistencyChecks(
     {
-      missionCode: 'M14',
+      missionCode: 'M10',
       estimatedScore: 20,
-      evidenceDescription: 'Duas sementes colocadas dentro da estação',
+      evidenceDescription: 'Aranha e caracol permanecem intactos no local inicial',
     },
-    { m13: 'auto', m14: 'fazenda', m15: 'auto' }
+    { m13: 'auto', m14: 'auto', m15: 'auto' },
+    'execution'
   );
-  assert.equal(m14Ambiguous.needsVerification, true);
+  assert.equal(m10InExec.needsVerification, true);
 
-  const m15AutoBonus = applyRulebookConsistencyChecks(
+  const m10InFull = applyRulebookConsistencyChecks(
     {
-      missionCode: 'M15',
-      estimatedScore: 40,
-      evidenceDescription: 'Todos os 3 itens concluídos',
+      missionCode: 'M10',
+      estimatedScore: 20,
+      evidenceDescription: 'Aranha e caracol permanecem intactos no local inicial',
     },
-    { m13: 'auto', m14: 'auto', m15: 'auto' }
+    { m13: 'auto', m14: 'auto', m15: 'auto' },
+    'full_round'
   );
-  assert.equal(m15AutoBonus.needsVerification, true);
+  assert.equal(Boolean(m10InFull.needsVerification), false);
 
   const m15ExplicitCity = applyRulebookConsistencyChecks(
     {

@@ -17,6 +17,7 @@ import {
   detectAiProviderFromKey,
   formatTimeMMSS,
   mergeSegmentAnalyses,
+  normalizeCaptureMode,
   providerDisplayName,
   RouteCandidate,
   SanitizedMissionDetection,
@@ -184,6 +185,7 @@ export async function hasBackendServer(forceRefresh = false): Promise<boolean> {
 const DEFAULT_GEMINI_FALLBACK = [
   'gemini-4-hydrogen',
   'gemini-3.5-flash',
+  'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
   'gemini-2.5-flash',
   'gemma-3-27b-it',
@@ -663,7 +665,7 @@ export function probeBrowserVideoDuration(file: File): Promise<number> {
       video.removeAttribute('src');
       resolve(Number.isFinite(dur) && dur > 0 ? dur : 0);
     };
-    video.onloadedmetadata = () => {
+    const handleMeta = () => {
       if (Number.isFinite(video.duration) && video.duration > 0) {
         done(video.duration);
         return;
@@ -672,7 +674,8 @@ export function probeBrowserVideoDuration(file: File): Promise<number> {
       if (video.duration === Infinity) {
         video.ontimeupdate = () => {
           video.ontimeupdate = null;
-          const resolvedDur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : video.currentTime;
+          const resolvedDur =
+            Number.isFinite(video.duration) && video.duration > 0 ? video.duration : video.currentTime;
           video.currentTime = 0;
           done(resolvedDur);
         };
@@ -681,12 +684,16 @@ export function probeBrowserVideoDuration(file: File): Promise<number> {
         } catch {
           done(0);
         }
-      } else {
-        done(0);
+      }
+    };
+    video.onloadedmetadata = handleMeta;
+    video.ondurationchange = () => {
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        done(video.duration);
       }
     };
     video.onerror = () => done(0);
-    window.setTimeout(() => done(0), 5000);
+    window.setTimeout(() => done(0), 10000);
     video.src = url;
   });
 }
@@ -885,6 +892,183 @@ async function extractVideoSegmentKeyframes(
   });
 }
 
+/**
+ * Extracts keyframes across ALL uncached segments of a >1-minute video in ONE single video load/decoder session
+ * so long 2m30s-5m00s videos don't re-decode from scratch for every part.
+ */
+async function extractVideoSegmentKeyframesBatch(
+  file: File,
+  tasks: Array<{ key: string; startSec: number; endSec: number; targetFrames: number }>,
+  signal?: AbortSignal,
+  targetWidth = 720,
+  jpegQuality = 0.76,
+  onTaskStart?: (taskIndex: number, totalTasks: number) => void
+): Promise<Map<string, Array<{ timestampSec: number; base64Data: string }>>> {
+  if (tasks.length === 0) return new Map();
+
+  return new Promise((resolve, reject) => {
+    const video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+
+    const objectUrl = URL.createObjectURL(file);
+    let settled = false;
+
+    const cleanup = () => {
+      URL.revokeObjectURL(objectUrl);
+      video.removeAttribute('src');
+      video.load();
+    };
+
+    if (signal?.aborted) {
+      cleanup();
+      reject(new Error('ABORTED'));
+      return;
+    }
+
+    const abortHandler = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error('ABORTED'));
+    };
+    signal?.addEventListener('abort', abortHandler, { once: true });
+
+    let started = false;
+    const loadGuardTimer = window.setTimeout(() => {
+      if (settled || started) return;
+      settled = true;
+      signal?.removeEventListener('abort', abortHandler);
+      cleanup();
+      reject(new Error('O navegador demorou para abrir este vídeo (>30s). Tente outro formato MP4 padrão.'));
+    }, 30000);
+
+    video.onerror = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(loadGuardTimer);
+      signal?.removeEventListener('abort', abortHandler);
+      cleanup();
+      reject(new Error('O navegador não conseguiu decodificar este vídeo (codec não suportado). Tente MP4 H.264.'));
+    };
+
+    const runBatch = async () => {
+      if (settled || started) return;
+      if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) return;
+      started = true;
+      window.clearTimeout(loadGuardTimer);
+
+      try {
+        try {
+          await video.play();
+          video.pause();
+        } catch {
+          // ignore autoplay block
+        }
+
+        const probedDur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+        const maxTaskEnd = Math.max(...tasks.map((t) => t.endSec), 30);
+        const safeDur = Math.max(1, probedDur || maxTaskEnd);
+
+        const srcW = video.videoWidth || 640;
+        const srcH = video.videoHeight || 360;
+        const targetW = Math.min(targetWidth, srcW);
+        const targetH = Math.max(2, Math.round((srcH * targetW) / srcW));
+
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) throw new Error('Canvas indisponível para extrair quadros.');
+
+        const resultMap = new Map<string, Array<{ timestampSec: number; base64Data: string }>>();
+        let nonBlackTotal = 0;
+
+        for (let tIdx = 0; tIdx < tasks.length; tIdx++) {
+          if (signal?.aborted) throw new Error('ABORTED');
+          onTaskStart?.(tIdx, tasks.length);
+
+          const task = tasks[tIdx];
+          const rawStart = Math.max(0, Math.min(task.startSec, safeDur - 0.5));
+          const clampedStart = rawStart === 0 && safeDur > 2 ? 0.12 : rawStart;
+          const clampedEnd = Math.max(clampedStart + 0.5, Math.min(task.endSec, safeDur));
+          const span = clampedEnd - clampedStart;
+
+          const frameCount = Math.max(2, Math.min(task.targetFrames, Math.ceil(span / 1.5) + 1));
+          const step = frameCount > 1 ? span / (frameCount - 1) : 0;
+          const segFrames: Array<{ timestampSec: number; base64Data: string }> = [];
+
+          for (let i = 0; i < frameCount; i++) {
+            if (signal?.aborted) throw new Error('ABORTED');
+            const seekT = Math.min(safeDur - 0.12, clampedStart + i * step);
+
+            if (Math.abs(video.currentTime - seekT) < 0.04) {
+              await new Promise((r) => window.setTimeout(r, 45));
+            } else {
+              await new Promise<void>((resSeek) => {
+                let done = false;
+                const finishSeek = () => {
+                  if (done) return;
+                  done = true;
+                  video.removeEventListener('seeked', finishSeek);
+                  resSeek();
+                };
+                video.addEventListener('seeked', finishSeek, { once: true });
+                video.currentTime = seekT;
+                window.setTimeout(finishSeek, 1800);
+              });
+              await new Promise((r) => window.setTimeout(r, 25));
+            }
+
+            ctx.drawImage(video, 0, 0, targetW, targetH);
+            if (isCanvasFrameMostlyBlack(ctx, targetW, targetH)) {
+              await new Promise((r) => window.setTimeout(r, 110));
+              ctx.drawImage(video, 0, 0, targetW, targetH);
+            }
+            if (!isCanvasFrameMostlyBlack(ctx, targetW, targetH)) {
+              nonBlackTotal++;
+            }
+
+            const dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
+            const b64 = dataUrl.split(';base64,')[1] || '';
+            if (b64) {
+              segFrames.push({ timestampSec: seekT, base64Data: b64 });
+            }
+          }
+
+          resultMap.set(task.key, segFrames);
+        }
+
+        if (nonBlackTotal === 0) {
+          throw new Error(
+            'Não foi possível capturar imagem nítida deste vídeo no navegador (quadros pretos/codec incompatível). Converta para MP4 H.264 ou envie fotos da mesa.'
+          );
+        }
+
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', abortHandler);
+        cleanup();
+        resolve(resultMap);
+      } catch (err) {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', abortHandler);
+        cleanup();
+        reject(err);
+      }
+    };
+
+    video.onloadeddata = () => void runBatch();
+    video.oncanplay = () => void runBatch();
+    video.onloadedmetadata = () => void runBatch();
+    video.src = objectUrl;
+    video.load();
+    if (video.readyState >= 2) void runBatch();
+  });
+}
+
 async function stitchFramesIntoStoryboard(
   frames: Array<{ timestampSec: number; base64Data: string }>,
   cols = 3,
@@ -948,13 +1132,73 @@ async function stitchFramesIntoStoryboard(
   };
 }
 
+async function stitchLabeledImagesIntoGrid(
+  items: Array<{ label: string; base64Data: string }>,
+  cols = 2,
+  cellWidth = 620,
+  jpegQuality = 0.8
+): Promise<string> {
+  if (items.length === 0) return '';
+  if (items.length === 1) return items[0].base64Data;
+
+  const effectiveCols = Math.min(cols, items.length);
+  const rows = Math.max(1, Math.ceil(items.length / effectiveCols));
+  const loadedImgs = await Promise.all(
+    items.map(
+      (item) =>
+        new Promise<{ img: HTMLImageElement; label: string }>((resolve, reject) => {
+          const img = new Image();
+          img.onload = () => resolve({ img, label: item.label });
+          img.onerror = () => reject(new Error('Falha ao combinar imagens para análise.'));
+          img.src = `data:image/jpeg;base64,${item.base64Data}`;
+        })
+    )
+  );
+
+  const firstImg = loadedImgs[0]?.img;
+  const aspect = firstImg && firstImg.naturalWidth > 0 ? firstImg.naturalHeight / firstImg.naturalWidth : 9 / 16;
+  const cellHeight = Math.min(540, Math.max(160, Math.round(cellWidth * aspect)));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = effectiveCols * cellWidth;
+  canvas.height = rows * cellHeight;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas indisponível para combinar imagens.');
+
+  ctx.fillStyle = '#070b14';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  loadedImgs.forEach(({ img, label }, idx) => {
+    const col = idx % effectiveCols;
+    const row = Math.floor(idx / effectiveCols);
+    const x = col * cellWidth;
+    const y = row * cellHeight;
+    ctx.drawImage(img, x, y, cellWidth, cellHeight);
+    ctx.strokeStyle = 'rgba(34, 211, 238, 0.55)';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x + 1, y + 1, cellWidth - 2, cellHeight - 2);
+
+    const shortLabel = label.slice(0, 34);
+    ctx.font = 'bold 14px monospace';
+    const textW = ctx.measureText(shortLabel).width;
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.86)';
+    ctx.fillRect(x + 8, y + 8, textW + 14, 24);
+    ctx.fillStyle = '#67e8f9';
+    ctx.fillText(shortLabel, x + 15, y + 24);
+  });
+
+  const dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
+  return dataUrl.split(';base64,')[1] || '';
+}
+
 function sanitizeSegmentOutput(
   rawParsed: any,
   allowedMissions: Array<{ code: string; maxScore: number; validScores?: number[] }>,
   hasGabarito: boolean,
   trainingRulesApplied: number,
   informedCodes: string[],
-  dockConfig: MatDockConfig = DEFAULT_MAT_DOCK_CONFIG
+  dockConfig: MatDockConfig = DEFAULT_MAT_DOCK_CONFIG,
+  captureMode: 'full_round' | 'execution' = 'full_round'
 ): SanitizedSegmentAnalysis {
   const missionMap = new Map(allowedMissions.map((m) => [m.code.toUpperCase(), m]));
   const rawList = Array.isArray(rawParsed?.missionsDetected) ? rawParsed.missionsDetected : [];
@@ -987,7 +1231,8 @@ function sanitizeSegmentOutput(
         verificationQuestion: item?.verificationQuestion ? String(item.verificationQuestion) : undefined,
         ruleReference: item?.ruleReference ? String(item.ruleReference) : undefined,
       },
-      dockConfig
+      dockConfig,
+      captureMode
     );
 
     clampedScore = Math.max(0, Math.min(meta.maxScore || 40, checked.estimatedScore));
@@ -1118,24 +1363,25 @@ function deleteCheckpointFromStorage(key: string): void {
 export function buildVideoCheckpointBaseKey(
   file: File,
   informedMissions: string[],
-  captureMode: CaptureAnalysisMode = 'robot_action',
+  captureMode: CaptureAnalysisMode = 'full_round',
   trimStartSec = 0,
   trimEndSec = 0,
   dockConfig: MatDockConfig = DEFAULT_MAT_DOCK_CONFIG
 ): string {
+  const normalized = normalizeCaptureMode(captureMode);
   const cleaned = informedMissions
     .map((c) => c.trim().toUpperCase())
     .filter(Boolean)
     .sort()
     .join(',');
   const dockTag = `d:${dockConfig.m13}-${dockConfig.m14}-${dockConfig.m15}`;
-  return `${file.name}|${file.size}|${file.lastModified}|${captureMode}|${Math.round(trimStartSec)}-${Math.round(trimEndSec)}|${dockTag}|${cleaned}`;
+  return `${file.name}|${file.size}|${file.lastModified}|${normalized}|${Math.round(trimStartSec)}-${Math.round(trimEndSec)}|${dockTag}|${cleaned}`;
 }
 
 export function getVideoAnalysisCheckpoint(
   file: File | null | undefined,
   informedMissions: string[],
-  captureMode: CaptureAnalysisMode = 'robot_action',
+  captureMode: CaptureAnalysisMode = 'full_round',
   trimStartSec = 0,
   trimEndSec = 0,
   dockConfig: MatDockConfig = DEFAULT_MAT_DOCK_CONFIG
@@ -1201,6 +1447,7 @@ export interface AnalysisTelemetry {
 
 export async function analyzeMediaClientSide(params: {
   mediaFile: File;
+  mediaFiles?: File[];
   isVideo: boolean;
   videoDuration: number;
   trimStartSec?: number;
@@ -1218,6 +1465,7 @@ export async function analyzeMediaClientSide(params: {
 }) {
   const {
     mediaFile,
+    mediaFiles,
     isVideo,
     captureMode,
     informedMissions,
@@ -1226,6 +1474,8 @@ export async function analyzeMediaClientSide(params: {
     signal,
     onProgress,
   } = params;
+  const effectiveMediaFiles = mediaFiles && mediaFiles.length > 0 ? mediaFiles : [mediaFile];
+  const normalizedMode = normalizeCaptureMode(captureMode);
   const effectiveRulebook = params.rulebook || DEFAULT_BIOGLOW_RULEBOOK;
   const effectiveDockConfig = params.dockConfig || DEFAULT_MAT_DOCK_CONFIG;
 
@@ -1332,24 +1582,23 @@ export async function analyzeMediaClientSide(params: {
   }
 
   const modeInstruction =
-    captureMode === 'final_mat'
-      ? `MODO RESULTADO FINAL DO TAPETE:
-Você está vendo o estado FINAL da mesa após o round terminar.
-Varra todas as 5 regiões do tapete (Esquerda, Topo-Esquerda, Centro, Direita e Bases Intercambiáveis) e liste TODAS as missões concluídas ou parciais visíveis na mesa agora.`
-      : `MODO ROBÔ EM AÇÃO (COMPARAÇÃO ANTES vs DEPOIS + CRONOLOGIA):
-Você recebeu o QUADRO INICIAL (antes), o PAINEL CRONOLÓGICO (#1..#N) e o QUADRO FINAL (depois) em alta nitidez.
-Compare atentamente o que mudou na mesa entre o QUADRO INICIAL e o QUADRO FINAL e observe onde o robô passou/atuou!
-IMPORTANTE: Um round costuma executar 4 a 8 missões! NÃO pare nas 2 primeiras missões — faça uma varredura completa das 5 áreas da mesa:
-1. ESQUERDA / TOPO-ESQUERDA: M02 (sementes soltas do pendúnculo), M03 (bandeira da rocha abaixada), M04 (folhas removidas sem derrubar o grilo verde), M05 (raiz estendida).
-2. CENTRO / INFERIOR: M01 (drone fora do tapete / marcador vermelho LiDAR), M08 (trepadeira encostada no tapete), M09 (plataforma bege elevada / armadilha / semente solta).
-3. DIREITA / TOPO-DIREITA: M06 (formiga no ninho + fragmentos), M07 (micélio estendido), M11 (tampa abaixada tocando tapete), M12 (bengala erguida / tirante).
-4. BASES INTERCAMBIÁVEIS (mina/cidade/fazenda): M13 (espécie-chave + árvores içadas), M14 (sementes na estação de replantio), M15 (cobertura/claraboia/escotilha).
-Nunca inclua M10 automaticamente a menos que o operador peça ou o robô interaja especificamente com ela.`;
+    normalizedMode === 'execution'
+      ? `MODO EXECUÇÃO DO ROBÔ (SOMENTE O QUE O ROBÔ TOCOU OU MOVEU):
+Você está analisando APENAS as missões alteradas pela execução vista no vídeo.
+Compare QUADRO INICIAL (antes) vs PAINEL CRONOLÓGICO (#1..#N) vs QUADRO FINAL (depois) e identifique EXCLUSIVAMENTE as missões em que o robô ou seus anexos tocaram, moveram, entregaram, içaram ou acionaram o modelo.
+REGRA RÍGIDA DO MODO EXECUÇÃO: NÃO marque M10 (Aranha/Caracol intactos) ou outros modelos intactos que o robô NÃO tocou.`
+      : `MODO ROUND COMPLETO (ANALISAR O TAPETE TODO — M01 A M15):
+Você está analisando o ROUND COMPLETO / MESA INTEIRA (por vídeo do round, passeio da câmera ou fotos de ângulos do tapete).
+Faça uma varredura completa das 4 regiões do tapete (Oeste, Centro/Árvore, Leste e Bases Intercambiáveis M13/M14/M15) e liste TODAS as missões visivelmente pontuadas no estado final da mesa!
+- Se o robô executou ações no vídeo, registre TODAS elas E também o estado pontuável de toda a mesa ao fim (incluindo M10 — Aranha + Caracol = 20 pts se ambos estiverem intactos na posição inicial e não houver interação contrária).
+- NÃO pare nas primeiras 1 ou 2 missões! Verifique região por região antes de fechar o JSON.`;
 
   const scopeInstruction =
     cleanedInformed.length > 0
       ? `ESCOPO INFORMADO PELO OPERADOR: Avalie EXCLUSIVAMENTE [${cleanedInformed.join(', ')}].`
-      : `ESCOPO AUTOMÁTICO: detecte TODAS as missões alteradas ou executadas entre M01 e M15 (sem omitir missões visíveis).`;
+      : normalizedMode === 'execution'
+      ? `ESCOPO AUTOMÁTICO (EXECUÇÃO): detecte TODAS as missões tocadas ou movidas pelo robô entre M01 e M15.`
+      : `ESCOPO AUTOMÁTICO (ROUND COMPLETO): detecte TODAS as missões pontuadas no tapete inteiro entre M01 e M15 (sem omitir missões visíveis).`;
 
   const compactGuide = activeMissions
     .map(
@@ -1363,7 +1612,8 @@ Nunca inclua M10 automaticamente a menos que o operador peça ou o robô interaj
   const rulebookRefereeSection = buildRulebookRefereePromptSection(
     effectiveRulebook,
     effectiveDockConfig,
-    allowedCodesList
+    allowedCodesList,
+    normalizedMode
   );
 
   const JSON_SCHEMA_HINT = `
@@ -1391,11 +1641,11 @@ RESPONDA ESTRITAMENTE COM UM ÚNICO OBJETO JSON VÁLIDO (sem markdown) neste for
   ]
 }`;
 
-  const buildPrompt = (segmentNote = '') => `
+  const buildPrompt = (segmentNote = '', alreadyDetectedSummary = '') => `
 Árbitro oficial FIRST LEGO League (Temporada BIOGLOW).
-${segmentNote ? `TRECHO ANALISADO: ${segmentNote}\n` : ''}${modeInstruction}
+${segmentNote ? `TRECHO / MÍDIA ANALISADA: ${segmentNote}\n` : ''}${alreadyDetectedSummary ? `CONTEXTO PRESERVADO DAS PARTES ANTERIORES (NÃO PERDER MISSÕES JÁ CONFIRMADAS — FOQUE EM COMPLETAR COM AS NOVAS OU MELHORAR EVIDÊNCIAS):\n${alreadyDetectedSummary}\n\n` : ''}${modeInstruction}
 ${scopeInstruction}
-${hasGabarito ? `GABARITO ATIVO (${relevantRefImages.length} fotos anexadas): compare com as fotos.` : 'Avalie estritamente pelo Livro de Regras oficial abaixo.'}
+${hasGabarito ? `GABARITO ATIVO (${relevantRefImages.length} fotos anexadas): compare com as fotos.` : 'Avalie estritamente pelo Livro de Regras oficial e Mapa de Posições abaixo.'}
 ${trainingPromptSection}
 ${rulebookRefereeSection}
 VALORES VÁLIDOS DE PONTUAÇÃO:
@@ -1458,7 +1708,7 @@ ${compactGuide}
     const ctrl = new AbortController();
     const abortRelay = () => ctrl.abort();
     signal?.addEventListener('abort', abortRelay, { once: true });
-    const timer = window.setTimeout(() => ctrl.abort(), 60000);
+    const timer = window.setTimeout(() => ctrl.abort(), 70000);
 
     try {
       const useServerKey = !candidate.apiKey || candidate.apiKey === SERVER_GEMINI_KEY_TOKEN;
@@ -1471,6 +1721,7 @@ ${compactGuide}
           useServerKey,
           apiKey: useServerKey ? undefined : candidate.apiKey,
           allowedCodesList,
+          captureMode: normalizedMode,
           parts: multimodalParts,
         }),
       });
@@ -1506,19 +1757,22 @@ ${compactGuide}
         ? 'https://api.groq.com/openai/v1/chat/completions'
         : 'https://openrouter.ai/api/v1/chat/completions';
 
-    const maxRefImgs = skipReferences ? 0 : candidate.provider === 'groq' ? 0 : 1;
+    // Keep text rule/tier notes for all providers; limit extra reference images on smaller-window providers without dropping any round media!
+    const maxRefImgs = skipReferences ? 0 : candidate.provider === 'groq' ? 0 : 2;
     let refAdded = 0;
     const rawItems: any[] = [
       {
         type: 'text',
-        text: `Você é um árbitro rigoroso da FLL (BIOGLOW). Códigos permitidos: [${allowedCodesList.join(', ')}].\n${JSON_SCHEMA_HINT}`,
+        text: `Você é um árbitro rigoroso da FLL (BIOGLOW). Modo: ${normalizedMode === 'execution' ? 'EXECUÇÃO' : 'ROUND COMPLETO'}. Códigos permitidos: [${allowedCodesList.join(', ')}].\n${JSON_SCHEMA_HINT}`,
       },
     ];
 
     if (!skipReferences) {
       for (const p of [...referenceParts, ...trainingParts]) {
-        if (p?.text && refAdded < maxRefImgs) {
-          rawItems.push({ type: 'text', text: p.text });
+        if (p?.text) {
+          if (refAdded < maxRefImgs || String(p.text).startsWith('[EXEMPLO')) {
+            rawItems.push({ type: 'text', text: p.text });
+          }
         } else if (p?.inlineData?.data && refAdded < maxRefImgs) {
           refAdded++;
           rawItems.push({
@@ -1530,18 +1784,39 @@ ${compactGuide}
     }
 
     rawItems.push({ type: 'text', text: 'MÍDIA DO ROUND:' });
-    const mediaImageCount = mediaParts.filter((p) => p?.inlineData?.data).length;
-    const effectiveMediaParts =
-      candidate.provider === 'groq' && mediaImageCount > 2
-        ? mediaParts.slice(-4) // keeps Storyboard (text+img) + Final HD frame (text+img) = max 2 images for Groq
-        : mediaParts;
-    for (const p of effectiveMediaParts) {
-      if (p?.text) rawItems.push({ type: 'text', text: p.text });
+    const mediaImageEntries: Array<{ label: string; base64Data: string }> = [];
+    let pendingLabel = '';
+    for (const p of mediaParts) {
+      if (p?.text) pendingLabel = String(p.text);
       else if (p?.inlineData?.data) {
-        rawItems.push({
-          type: 'image_url',
-          image_url: { url: `data:${p.inlineData.mimeType || 'image/jpeg'};base64,${p.inlineData.data}` },
+        mediaImageEntries.push({
+          label: pendingLabel || `Quadro ${mediaImageEntries.length + 1}`,
+          base64Data: String(p.inlineData.data),
         });
+        pendingLabel = '';
+      }
+    }
+
+    // Never drop start frames or extra photos on Groq — stitch into a single labeled high-res grid if >3 images
+    if (candidate.provider === 'groq' && mediaImageEntries.length > 3) {
+      const combinedB64 = await stitchLabeledImagesIntoGrid(mediaImageEntries, 2, 620, 0.8);
+      rawItems.push({
+        type: 'text',
+        text: `PAINEL COMBINADO COM TODAS AS ${mediaImageEntries.length} IMAGENS (${mediaImageEntries.map((e, i) => `#${i + 1}: ${e.label}`).join(' | ')}):`,
+      });
+      rawItems.push({
+        type: 'image_url',
+        image_url: { url: `data:image/jpeg;base64,${combinedB64}` },
+      });
+    } else {
+      for (const p of mediaParts) {
+        if (p?.text) rawItems.push({ type: 'text', text: p.text });
+        else if (p?.inlineData?.data) {
+          rawItems.push({
+            type: 'image_url',
+            image_url: { url: `data:${p.inlineData.mimeType || 'image/jpeg'};base64,${p.inlineData.data}` },
+          });
+        }
       }
     }
     rawItems.push({ type: 'text', text: promptText });
@@ -1559,7 +1834,7 @@ ${compactGuide}
     const ctrl = new AbortController();
     const abortRelay = () => ctrl.abort();
     signal?.addEventListener('abort', abortRelay, { once: true });
-    const timer = window.setTimeout(() => ctrl.abort(), 36000);
+    const timer = window.setTimeout(() => ctrl.abort(), 42000);
 
     try {
       const headers: Record<string, string> = {
@@ -1579,7 +1854,7 @@ ${compactGuide}
           model: candidate.model,
           messages: [{ role: 'user', content: contentItems }],
           temperature: 0.1,
-          max_tokens: 1200,
+          max_tokens: 2600,
         }),
       });
       window.clearTimeout(timer);
@@ -1682,18 +1957,23 @@ ${compactGuide}
       }
     }
 
-    // Brief retry pass across healthy/diverse slots if transient congestion happened
+    // Brief retry pass across healthy/diverse slots preserving references unless payload exceeded limits
+    const payloadTooLarge =
+      extractErrorText(lastErr).toLowerCase().includes('413') ||
+      extractErrorText(lastErr).toLowerCase().includes('payload') ||
+      extractErrorText(lastErr).toLowerCase().includes('too large');
+
     if (sawTransient && !signal?.aborted) {
       const retrySlice = queue.slice(0, Math.min(3, queue.length));
-      onProgress(Math.min(95, progressPct + 4), 'Pico temporário nas APIs — tentando rota alternativa em 2s...', telemetryBase);
-      await new Promise((r) => window.setTimeout(r, 2000));
+      onProgress(Math.min(95, progressPct + 4), 'Pico temporário nas APIs — tentando rota alternativa em 3s...', telemetryBase);
+      await new Promise((r) => window.setTimeout(r, 3200));
       for (const cand of retrySlice) {
         if (signal?.aborted) throw new Error('ABORTED');
         try {
           const parsedData =
             cand.provider === 'gemini'
-              ? await executeGeminiCandidate(cand, mediaParts, promptText, true)
-              : await executeOpenAiCompatibleCandidate(cand, mediaParts, promptText, true);
+              ? await executeGeminiCandidate(cand, mediaParts, promptText, payloadTooLarge ? true : skipReferences)
+              : await executeOpenAiCompatibleCandidate(cand, mediaParts, promptText, payloadTooLarge ? true : skipReferences);
           stickyRouteKey = cand.routeKey;
           return { parsedData, candidate: cand };
         } catch (retryErr) {
@@ -1723,7 +2003,7 @@ ${compactGuide}
                 activeModel: srvModel,
               }
             );
-            const parsedData = await executeGeminiCandidate(srvCand, mediaParts, promptText, true);
+            const parsedData = await executeGeminiCandidate(srvCand, mediaParts, promptText, payloadTooLarge);
             return { parsedData, candidate: srvCand };
           } catch (srvErr) {
             lastErr = srvErr;
@@ -1741,15 +2021,40 @@ ${compactGuide}
     validScores: m.validScores,
   }));
 
-  // 1. PHOTO / FINAL MAT SNAPSHOT PATH
+  // 1. PHOTO / MULTI-ANGLE MAT SNAPSHOTS PATH
   if (!isVideo) {
-    onProgress(24, 'Otimizando foto da mesa...');
-    const compressedB64 = await compressPhotoForAnalysis(mediaFile, 1280, 0.84);
+    const photoBatch = effectiveMediaFiles.slice(0, 8);
+    onProgress(
+      24,
+      photoBatch.length > 1
+        ? `Otimizando ${photoBatch.length} fotos da mesa...`
+        : 'Otimizando foto da mesa...'
+    );
+    const maxDim = photoBatch.length > 3 ? 1150 : 1280;
+    const compressedList = await Promise.all(
+      photoBatch.map((pf) => compressPhotoForAnalysis(pf, maxDim, 0.84))
+    );
+
+    const photoMediaParts: any[] = [];
+    compressedList.forEach((b64, idx) => {
+      if (photoBatch.length > 1) {
+        photoMediaParts.push({
+          text: `FOTO ${idx + 1}/${compressedList.length} DO TAPETE (${photoBatch[idx].name || `Ângulo ${idx + 1}`}) — combine as evidências de todas as fotos:`,
+        });
+      }
+      photoMediaParts.push({ inlineData: { mimeType: 'image/jpeg', data: b64 } });
+    });
+
+    const photoNote =
+      photoBatch.length > 1
+        ? `${photoBatch.length} fotos do tapete tiradas de ângulos diferentes. Integre todas as visões sem duplicar a mesma missão; some o resultado completo visível da mesa.`
+        : 'Foto única do tapete da mesa BIOGLOW.';
+
     const { parsedData, candidate } = await executeWithZeroLossFailover(
-      [{ inlineData: { mimeType: 'image/jpeg', data: compressedB64 } }],
-      buildPrompt('Foto única do resultado final da mesa.'),
+      photoMediaParts,
+      buildPrompt(photoNote),
       45,
-      'Analisando resultado final',
+      photoBatch.length > 1 ? `Analisando ${photoBatch.length} fotos do tapete` : 'Analisando foto do tapete',
       { currentPart: 1, totalParts: 1, completedParts: 0 }
     );
     const sanitized = sanitizeSegmentOutput(
@@ -1758,14 +2063,17 @@ ${compactGuide}
       hasGabarito,
       relevantTraining.length,
       cleanedInformed,
-      effectiveDockConfig
+      effectiveDockConfig,
+      normalizedMode
     );
+    const modelLabel =
+      candidate.apiKey === SERVER_GEMINI_KEY_TOKEN
+        ? `Servidor Gemini (${candidate.model})`
+        : `Chave ${candidate.slotId} (${candidate.provider}:${candidate.model})`;
     return {
       ...sanitized,
-      modelUsed:
-        candidate.apiKey === SERVER_GEMINI_KEY_TOKEN
-          ? `Servidor Gemini (${candidate.model})`
-          : `Chave ${candidate.slotId} (${candidate.provider}:${candidate.model})`,
+      modelUsed: modelLabel,
+      modelsUsedHistory: [modelLabel],
       totalExpectedParts: 1,
       completedPartsCount: 1,
       pendingPartsCount: 0,
@@ -1787,13 +2095,13 @@ ${compactGuide}
     totalDurationSec: totalDur,
     trimStartSec: trimStart,
     trimEndSec: trimEnd,
-    captureMode,
+    captureMode: normalizedMode,
   });
 
   const baseKey = buildVideoCheckpointBaseKey(
     mediaFile,
     cleanedInformed,
-    captureMode,
+    normalizedMode,
     trimStart,
     trimEnd,
     effectiveDockConfig
@@ -1829,6 +2137,55 @@ ${compactGuide}
     writeCheckpointToStorage(rec);
   };
 
+  // Pre-extract all uncached segment frames in ONE video decoder load for long (>1m) videos!
+  const isSingleSegment = segments.length === 1;
+  const partFrameCount = isSingleSegment ? 12 : 8;
+  const partCols = 4;
+  const partCellWidth = isSingleSegment ? 440 : 380;
+  const partStoryboardQuality = isSingleSegment ? 0.8 : 0.75;
+  const partTargetWidth = isSingleSegment ? 800 : 720;
+  const partJpegQuality = isSingleSegment ? 0.8 : 0.76;
+
+  const missingExtractTasks = segments
+    .filter((seg) => !completedMap.has(seg.index))
+    .map((seg) => ({
+      key: `${checkpointKey}|hd4|${seg.index}|${partFrameCount}`,
+      startSec: seg.startSec,
+      endSec: seg.endSec,
+      targetFrames: partFrameCount,
+    }))
+    .filter((t) => {
+      const cachedF = memoryFrameCache.get(t.key);
+      return !cachedF || cachedF.length === 0;
+    });
+
+  if (missingExtractTasks.length > 0) {
+    const batchFrames = await extractVideoSegmentKeyframesBatch(
+      mediaFile,
+      missingExtractTasks,
+      signal,
+      partTargetWidth,
+      partJpegQuality,
+      (taskIdx, totalTasks) => {
+        const pct = 18 + Math.round(((taskIdx + 0.5) / Math.max(1, totalTasks)) * 14);
+        onProgress(
+          pct,
+          totalTasks === 1
+            ? `Extraindo ${partFrameCount} quadros HD...`
+            : `Preparando quadros da Parte ${taskIdx + 1}/${totalTasks}...`,
+          {
+            currentPart: taskIdx + 1,
+            totalParts: segments.length,
+            completedParts: completedMap.size,
+          }
+        );
+      }
+    );
+    batchFrames.forEach((fList, fKey) => {
+      if (fList.length > 0) memoryFrameCache.set(fKey, fList);
+    });
+  }
+
   for (let i = 0; i < segments.length; i++) {
     if (signal?.aborted) throw new Error('ABORTED');
     const seg = segments[i];
@@ -1839,7 +2196,7 @@ ${compactGuide}
       resumedCount++;
       lastUsedLabel = cached.successfulModel || lastUsedLabel;
       onProgress(
-        22 + Math.round(((i + 1) / segments.length) * 70),
+        32 + Math.round(((i + 1) / segments.length) * 62),
         `Parte ${i + 1}/${segments.length} já salva — pulando sem refazer...`,
         {
           currentPart: i + 1,
@@ -1857,72 +2214,85 @@ ${compactGuide}
     }
 
     const label = `${formatTimeMMSS(seg.startSec)}–${formatTimeMMSS(seg.endSec)}`;
-    const basePct = 22 + Math.round((i / segments.length) * 68);
-    const isFinalMatVideo = captureMode === 'final_mat';
-    const isSingle = segments.length === 1;
+    const basePct = 32 + Math.round((i / segments.length) * 60);
+    const isSingle = isSingleSegment;
+    const isLastSeg = i === segments.length - 1;
 
-    const frameCount = isFinalMatVideo ? 6 : isSingle ? 12 : 9;
-    const cols = isSingle && !isFinalMatVideo ? 4 : 3;
-    const cellWidth = isFinalMatVideo ? 480 : 440;
-    const frameKey = `${checkpointKey}|hd3|${seg.index}|${frameCount}`;
+    const frameCount = partFrameCount;
+    const cols = partCols;
+    const cellWidth = partCellWidth;
+    const frameKey = `${checkpointKey}|hd4|${seg.index}|${frameCount}`;
 
     let frames = memoryFrameCache.get(frameKey);
     if (!frames || frames.length === 0) {
-      onProgress(
-        basePct,
-        isSingle
-          ? `Extraindo ${frameCount} quadros HD (${label})...`
-          : `Extraindo Parte ${i + 1}/${segments.length} (${label})...`,
-        {
-          currentPart: i + 1,
-          totalParts: segments.length,
-          completedParts: completedMap.size,
-        }
-      );
-
       frames = await extractVideoSegmentKeyframes(
         mediaFile,
         seg.startSec,
         seg.endSec,
         frameCount,
         signal,
-        800,
-        0.8
+        partTargetWidth,
+        partJpegQuality
       );
       memoryFrameCache.set(frameKey, frames);
     }
 
-    const storyboard = await stitchFramesIntoStoryboard(frames, cols, cellWidth, 0.8);
+    const storyboard = await stitchFramesIntoStoryboard(frames, cols, cellWidth, partStoryboardQuality);
     const firstFrame = frames[0];
     const lastFrame = frames[frames.length - 1];
     const frameParts: any[] = [];
 
-    if (!isFinalMatVideo && firstFrame?.base64Data) {
+    if (firstFrame?.base64Data) {
       frameParts.push({
-        text: `1) QUADRO INICIAL DO TRECHO (${formatTimeMMSS(firstFrame.timestampSec)}) — Estado ANTES do robô:`,
+        text: `1) QUADRO INICIAL DO TRECHO (${formatTimeMMSS(firstFrame.timestampSec)}) — Estado ANTES deste trecho:`,
       });
       frameParts.push({ inlineData: { mimeType: 'image/jpeg', data: firstFrame.base64Data } });
     }
 
     frameParts.push({
-      text: `${isFinalMatVideo ? '1)' : '2)'} PAINEL CRONOLÓGICO DE ${frames.length} QUADROS (${storyboard.timestamps.join(' -> ')}):`,
+      text: `2) PAINEL CRONOLÓGICO DE ${frames.length} QUADROS (${storyboard.timestamps.join(' -> ')}):`,
     });
     frameParts.push({ inlineData: { mimeType: 'image/jpeg', data: storyboard.base64Data } });
 
     if (lastFrame?.base64Data) {
       frameParts.push({
-        text: `${isFinalMatVideo ? '2)' : '3)'} QUADRO FINAL EM ALTA DEFINIÇÃO (${formatTimeMMSS(lastFrame.timestampSec)}) — Inspecione TODAS as missões na mesa neste estado final:`,
+        text: `3) QUADRO FINAL EM ALTA DEFINIÇÃO (${formatTimeMMSS(lastFrame.timestampSec)}) — ${
+          normalizedMode === 'full_round'
+            ? 'Inspecione TODAS as missões visíveis no tapete inteiro neste estado final:'
+            : 'Compare o que o robô alterou entre o início e este quadro final:'
+        }`,
       });
       frameParts.push({ inlineData: { mimeType: 'image/jpeg', data: lastFrame.base64Data } });
     }
 
-    const promptText = buildPrompt(
-      isFinalMatVideo
-        ? `Quadros finais do round (${label}). Foque exclusivamente no estado final das missões na mesa.`
+    // Preserve prior confirmed missions across segments/model swaps so nothing is lost when providers change
+    const priorSummaryMap = new Map<string, number>();
+    for (const prevSeg of partResults) {
+      for (const m of prevSeg.sanitized.missionsDetected) {
+        const cur = priorSummaryMap.get(m.missionCode) || 0;
+        if (m.estimatedScore >= cur) priorSummaryMap.set(m.missionCode, m.estimatedScore);
+      }
+    }
+    const alreadyDetectedSummary =
+      priorSummaryMap.size > 0
+        ? Array.from(priorSummaryMap.entries())
+            .sort((a, b) => a[0].localeCompare(b[0]))
+            .map(([c, pts]) => `${c} (${pts} pts)`)
+            .join(', ')
+        : '';
+
+    const segmentDesc =
+      normalizedMode === 'full_round'
+        ? isSingle
+          ? `Round completo (${label}). Compare QUADRO INICIAL, PAINEL CRONOLÓGICO #1..#${frames.length} e QUADRO FINAL cobrindo todo o tapete.`
+          : isLastSeg
+          ? `Parte FINAL ${i + 1}/${segments.length} (${label}). Registre ações finais E audite todo o tapete visível (M01–M15).`
+          : `Parte ${i + 1}/${segments.length} (${label}). Liste TODAS as missões vistas ou concluídas neste trecho.`
         : isSingle
-        ? `Trecho completo (${label}). Compare QUADRO INICIAL vs PAINEL CRONOLÓGICO #1..#${frames.length} vs QUADRO FINAL.`
-        : `Parte ${i + 1}/${segments.length} (${label}). Liste TODAS as missões alteradas ou concluídas neste trecho.`
-    );
+        ? `Execução (${label}). Liste EXCLUSIVAMENTE o que o robô tocou/moveu comparando início vs fim.`
+        : `Parte ${i + 1}/${segments.length} (${label}) da execução. Liste EXCLUSIVAMENTE as missões tocadas ou movidas pelo robô neste trecho.`;
+
+    const promptText = buildPrompt(segmentDesc, alreadyDetectedSummary);
 
     try {
       const { parsedData, candidate } = await executeWithZeroLossFailover(
@@ -1944,7 +2314,8 @@ ${compactGuide}
         hasGabarito,
         relevantTraining.length,
         cleanedInformed,
-        effectiveDockConfig
+        effectiveDockConfig,
+        normalizedMode
       );
       const usedLabel =
         candidate.apiKey === SERVER_GEMINI_KEY_TOKEN
@@ -1990,9 +2361,17 @@ ${compactGuide}
     merged.gabaritoWarning = merged.gabaritoWarning ? `${partialMsg} · ${merged.gabaritoWarning}` : partialMsg;
   }
 
+  const historyList =
+    merged.modelsUsedHistory && merged.modelsUsedHistory.length > 0
+      ? merged.modelsUsedHistory
+      : lastUsedLabel
+      ? [lastUsedLabel]
+      : ['multi-key-storyboard'];
+
   return {
     ...merged,
-    modelUsed: lastUsedLabel || 'multi-key-storyboard',
+    modelUsed: historyList.join(' -> '),
+    modelsUsedHistory: historyList,
     totalExpectedParts: segments.length,
     completedPartsCount: partResults.length,
     pendingPartsCount: failedSegments.length,

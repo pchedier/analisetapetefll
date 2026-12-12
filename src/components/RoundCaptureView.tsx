@@ -23,6 +23,9 @@ import {
   RefreshCw,
   AlertTriangle,
   BookOpen,
+  Layers,
+  X,
+  Circle,
 } from 'lucide-react';
 import { FolderMissionReference } from './FolderReferenceView';
 import {
@@ -47,6 +50,7 @@ import {
   CaptureAnalysisMode,
   computeVideoSegments,
   formatTimeMMSS,
+  normalizeCaptureMode,
   providerDisplayName,
 } from '../utils/aiFailoverPlan';
 import {
@@ -102,6 +106,7 @@ interface AnalysisResultData {
   mechanismNotes: string;
   missionsDetected: DetectedMissionItem[];
   modelUsed?: string;
+  modelsUsedHistory?: string[];
   usedGabarito?: boolean;
   trainingRulesApplied?: number;
   partsAnalyzed?: number;
@@ -137,17 +142,26 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
     setLocalDockConfig(next);
     onDockConfigChange?.(next);
   };
-  const [captureMode, setCaptureMode] = useState<CaptureAnalysisMode>('robot_action');
+  const [captureMode, setCaptureMode] = useState<CaptureAnalysisMode>('full_round');
   const [quickKey, setQuickKey] = useState('');
   const [isValidatingQuickKey, setIsValidatingQuickKey] = useState(false);
 
   const [mediaFile, setMediaFile] = useState<File | null>(null);
   const [mediaPreviewUrl, setMediaPreviewUrl] = useState<string | null>(null);
+  const [photoFiles, setPhotoFiles] = useState<File[]>([]);
+  const [photoUrls, setPhotoUrls] = useState<string[]>([]);
+  const [activePhotoIndex, setActivePhotoIndex] = useState<number>(0);
   const [isVideo, setIsVideo] = useState(false);
   const [videoDuration, setVideoDuration] = useState<number>(0);
   const [videoResolution, setVideoResolution] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [trimStartSec, setTrimStartSec] = useState<number>(0);
   const [trimEndSec, setTrimEndSec] = useState<number>(0);
+
+  // Live in-app camera recording state
+  const [isCameraOpen, setIsCameraOpen] = useState(false);
+  const [isRecordingLive, setIsRecordingLive] = useState(false);
+  const [recordElapsedSec, setRecordElapsedSec] = useState(0);
+  const [cameraError, setCameraError] = useState<string | null>(null);
 
   const [informedMissions, setInformedMissions] = useState<string[]>([]);
 
@@ -178,8 +192,15 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
+  const addPhotoInputRef = useRef<HTMLInputElement>(null);
   const previewVideoRef = useRef<HTMLVideoElement>(null);
   const previewImgRef = useRef<HTMLImageElement>(null);
+  const liveCameraVideoRef = useRef<HTMLVideoElement>(null);
+  const liveStreamRef = useRef<MediaStream | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<number | null>(null);
+  const recordStartedAtRef = useRef<number>(0);
   const scoreSheetRef = useRef<HTMLDivElement>(null);
   const activeAbortRef = useRef<AbortController | null>(null);
 
@@ -189,7 +210,10 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
     .filter((code) => validateMissionReference(references[code]).isValid)
     .sort();
 
-  const mediaSizeMb = mediaFile ? mediaFile.size / (1024 * 1024) : 0;
+  const mediaSizeMb = isVideo
+    ? (mediaFile ? mediaFile.size / (1024 * 1024) : 0)
+    : photoFiles.reduce((acc, f) => acc + f.size, 0) / (1024 * 1024);
+  const normalizedMode = normalizeCaptureMode(captureMode);
   const editableScore = editableMissions.reduce(
     (sum, m) => sum + (Number(m.estimatedScore) || 0),
     0
@@ -228,6 +252,32 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
   }, [mediaPreviewUrl]);
 
   useEffect(() => {
+    return () => {
+      photoUrls.forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, [photoUrls]);
+
+  const stopCameraTracks = () => {
+    if (recordTimerRef.current) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (liveStreamRef.current) {
+      liveStreamRef.current.getTracks().forEach((t) => t.stop());
+      liveStreamRef.current = null;
+    }
+    if (liveCameraVideoRef.current) {
+      liveCameraVideoRef.current.srcObject = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      stopCameraTracks();
+    };
+  }, []);
+
+  useEffect(() => {
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
       if (isAnalyzing) {
         e.preventDefault();
@@ -239,15 +289,69 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, [isAnalyzing]);
 
-  const loadMediaFile = async (file: File) => {
+  const loadSingleVideo = async (file: File, forcedDurationSec = 0) => {
     if (mediaPreviewUrl) URL.revokeObjectURL(mediaPreviewUrl);
+    photoUrls.forEach((u) => URL.revokeObjectURL(u));
 
-    const isVid = file.type.startsWith('video/') || /\.(mp4|mov|webm|m4v|avi|mkv)$/i.test(file.name);
     const url = URL.createObjectURL(file);
-
-    setIsVideo(isVid);
+    setPhotoFiles([]);
+    setPhotoUrls([]);
+    setActivePhotoIndex(0);
+    setIsVideo(true);
     setMediaFile(file);
     setMediaPreviewUrl(url);
+    setVideoDuration(forcedDurationSec);
+    setTrimStartSec(0);
+    setTrimEndSec(forcedDurationSec > 0 ? Math.round(forcedDurationSec) : 0);
+    setVideoResolution({ w: 0, h: 0 });
+    setResult(null);
+    setOriginalAiMissions([]);
+    setEditableMissions([]);
+    setLastErrorMsg(null);
+    setTrainingSaved(false);
+    setTrainingNote('');
+
+    const probed = await probeBrowserVideoDuration(file);
+    const bestDur = probed > 0 ? probed : forcedDurationSec;
+    if (bestDur > 0) {
+      setVideoDuration(bestDur);
+      setTrimStartSec(0);
+      setTrimEndSec(Math.round(bestDur));
+    }
+  };
+
+  const loadPhotoFiles = (incoming: File[], append = false) => {
+    const imagesOnly = incoming.filter(
+      (f) => f.type.startsWith('image/') || /\.(jpe?g|png|webp|heic|bmp)$/i.test(f.name)
+    );
+    if (imagesOnly.length === 0) return;
+
+    if (!append && mediaPreviewUrl) {
+      URL.revokeObjectURL(mediaPreviewUrl);
+      setMediaPreviewUrl(null);
+    }
+
+    const baseFiles = append && !isVideo ? photoFiles : [];
+    const baseUrls = append && !isVideo ? photoUrls : [];
+    if (!append) {
+      photoUrls.forEach((u) => URL.revokeObjectURL(u));
+    }
+
+    const slotsLeft = Math.max(0, 8 - baseFiles.length);
+    const added = imagesOnly.slice(0, slotsLeft);
+    if (added.length === 0) {
+      onShowToast('Máximo de 8 fotos por análise atingido.', 'info');
+      return;
+    }
+
+    const nextFiles = [...baseFiles, ...added];
+    const nextUrls = [...baseUrls, ...added.map((f) => URL.createObjectURL(f))];
+
+    setIsVideo(false);
+    setPhotoFiles(nextFiles);
+    setPhotoUrls(nextUrls);
+    setActivePhotoIndex(append ? nextFiles.length - 1 : 0);
+    setMediaFile(nextFiles[0]);
     setVideoDuration(0);
     setTrimStartSec(0);
     setTrimEndSec(0);
@@ -258,23 +362,128 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
     setLastErrorMsg(null);
     setTrainingSaved(false);
     setTrainingNote('');
-
-    if (!isVid) {
-      setCaptureMode('final_mat');
-    } else {
-      const probed = await probeBrowserVideoDuration(file);
-      if (probed > 0) {
-        setVideoDuration(probed);
-        setTrimStartSec(0);
-        setTrimEndSec(Math.round(probed));
-      }
+    if (normalizedMode === 'execution') {
+      setCaptureMode('full_round');
     }
   };
 
+  const handleRemovePhotoAt = (idx: number) => {
+    const targetUrl = photoUrls[idx];
+    if (targetUrl) URL.revokeObjectURL(targetUrl);
+    const nextFiles = photoFiles.filter((_, i) => i !== idx);
+    const nextUrls = photoUrls.filter((_, i) => i !== idx);
+    setPhotoFiles(nextFiles);
+    setPhotoUrls(nextUrls);
+    setMediaFile(nextFiles[0] || null);
+    setActivePhotoIndex((prev) => Math.max(0, Math.min(prev, nextFiles.length - 1)));
+  };
+
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const list: File[] = Array.from(e.target.files || []);
     e.target.value = '';
-    if (file) void loadMediaFile(file);
+    if (list.length === 0) return;
+
+    const firstVid = list.find(
+      (f) => f.type.startsWith('video/') || /\.(mp4|mov|webm|m4v|avi|mkv)$/i.test(f.name)
+    );
+    if (firstVid) {
+      void loadSingleVideo(firstVid);
+    } else {
+      loadPhotoFiles(list, false);
+    }
+  };
+
+  const handleAddPhotosChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const list: File[] = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (list.length > 0) loadPhotoFiles(list, true);
+  };
+
+  const handleOpenLiveCamera = async () => {
+    setCameraError(null);
+    if (!navigator.mediaDevices?.getUserMedia) {
+      cameraInputRef.current?.click();
+      return;
+    }
+    try {
+      stopCameraTracks();
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      });
+      liveStreamRef.current = stream;
+      setIsCameraOpen(true);
+      setIsRecordingLive(false);
+      setRecordElapsedSec(0);
+      window.setTimeout(() => {
+        if (liveCameraVideoRef.current) {
+          liveCameraVideoRef.current.srcObject = stream;
+          void liveCameraVideoRef.current.play().catch(() => {});
+        }
+      }, 60);
+    } catch {
+      setCameraError('Permissão da câmera negada ou indisponível neste navegador — use Câmera Nativa.');
+      onShowToast('Não foi possível abrir a câmera direta; use Câmera Nativa.', 'info');
+    }
+  };
+
+  const handleStartLiveRecording = () => {
+    const stream = liveStreamRef.current;
+    if (!stream || typeof MediaRecorder === 'undefined') {
+      cameraInputRef.current?.click();
+      return;
+    }
+    recordedChunksRef.current = [];
+    const preferredTypes = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4'];
+    const supportedType = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t));
+    const recorder = supportedType
+      ? new MediaRecorder(stream, { mimeType: supportedType, videoBitsPerSecond: 2_500_000 })
+      : new MediaRecorder(stream);
+
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) recordedChunksRef.current.push(ev.data);
+    };
+    recorder.onstop = () => {
+      const elapsed = Math.max(2, Math.round((Date.now() - recordStartedAtRef.current) / 1000));
+      const mime = recorder.mimeType || 'video/webm';
+      const ext = mime.includes('mp4') ? 'mp4' : 'webm';
+      const blob = new Blob(recordedChunksRef.current, { type: mime });
+      recordedChunksRef.current = [];
+      stopCameraTracks();
+      setIsRecordingLive(false);
+      setIsCameraOpen(false);
+      if (blob.size > 0) {
+        const recordedFile = new File([blob], `round-${Date.now()}.${ext}`, { type: mime });
+        void loadSingleVideo(recordedFile, elapsed);
+        onShowToast(`Vídeo de ${formatTimeMMSS(elapsed)} gravado e pronto para análise!`, 'success');
+      }
+    };
+
+    mediaRecorderRef.current = recorder;
+    recordStartedAtRef.current = Date.now();
+    setRecordElapsedSec(0);
+    setIsRecordingLive(true);
+    recorder.start(1000);
+    recordTimerRef.current = window.setInterval(() => {
+      setRecordElapsedSec(Math.floor((Date.now() - recordStartedAtRef.current) / 1000));
+    }, 500);
+  };
+
+  const handleStopLiveRecording = () => {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    }
+  };
+
+  const handleCloseLiveCamera = () => {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.onstop = null;
+      mediaRecorderRef.current.stop();
+    }
+    recordedChunksRef.current = [];
+    stopCameraTracks();
+    setIsRecordingLive(false);
+    setIsCameraOpen(false);
   };
 
   const handleVideoMetadata = (e: React.SyntheticEvent<HTMLVideoElement>) => {
@@ -334,11 +543,12 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
       const effectiveEnd = trimEndSec > trimStartSec ? trimEndSec : videoDuration;
       const resData = await analyzeMediaClientSide({
         mediaFile,
+        mediaFiles: isVideo ? [mediaFile] : photoFiles.length > 0 ? photoFiles : [mediaFile],
         isVideo,
         videoDuration,
         trimStartSec,
         trimEndSec: effectiveEnd,
-        captureMode,
+        captureMode: normalizedMode,
         informedMissions,
         references,
         trainingExamples,
@@ -620,7 +830,7 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
       operator: operatorName.trim() || 'Piloto FrancoDroid',
       strategy:
         strategyName.trim() ||
-        (captureMode === 'final_mat' ? 'Resultado Final do Tapete' : 'Vídeo do Round Test'),
+        (normalizedMode === 'full_round' ? 'Round Completo (Tapete)' : 'Execução do Robô'),
       totalTimeSeconds: Number(editableTime) || 150,
       totalScore: Number(editableScore) || 0,
       notes: result?.summary || 'Registro manual do round test.',
@@ -656,7 +866,7 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
             Registrar Round Test
           </h1>
           <p className="text-sm text-slate-400">
-            Grave o robô agindo ou envie a foto/vídeo do resultado final da mesa para calcular os pontos.
+            Grave o round na mesa, envie um vídeo longo (&gt;1 min) ou várias fotos do tapete para automatizar a súmula.
           </p>
         </div>
 
@@ -765,53 +975,73 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
         {/* LEFT COLUMN: Capture, Instant Cut, Scope & Execution */}
         <div className="lg:col-span-7 space-y-4">
           <div className="fd-surface rounded-xl p-5 space-y-4">
-            {/* Mode Switcher */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="inline-grid grid-cols-2 p-1 rounded-lg bg-[#0b1120] border border-slate-800 w-full sm:w-auto">
-                <button
-                  type="button"
-                  disabled={isAnalyzing}
-                  onClick={() => setCaptureMode('robot_action')}
-                  className={`px-3 py-1.5 rounded-md text-xs font-medium flex items-center justify-center gap-1.5 transition-colors ${
-                    captureMode === 'robot_action'
-                      ? 'bg-slate-800 text-cyan-300'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <Video className="w-3.5 h-3.5" />
-                  <span>Robô Agindo (Vídeo)</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={isAnalyzing}
-                  onClick={() => setCaptureMode('final_mat')}
-                  className={`px-3 py-1.5 rounded-md text-xs font-medium flex items-center justify-center gap-1.5 transition-colors ${
-                    captureMode === 'final_mat'
-                      ? 'bg-slate-800 text-cyan-300'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <Camera className="w-3.5 h-3.5" />
-                  <span>Resultado Final (Mesa)</span>
-                </button>
+            {/* Mode Switcher: Round Completo vs Execução */}
+            <div className="space-y-2">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="inline-grid grid-cols-2 p-1 rounded-lg bg-[#0b1120] border border-slate-800 w-full sm:w-auto">
+                  <button
+                    type="button"
+                    disabled={isAnalyzing}
+                    onClick={() => setCaptureMode('full_round')}
+                    className={`px-3 py-1.5 rounded-md text-xs font-medium flex items-center justify-center gap-1.5 transition-colors ${
+                      normalizedMode === 'full_round'
+                        ? 'bg-slate-800 text-cyan-300'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Layers className="w-3.5 h-3.5" />
+                    <span>Round Completo</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isAnalyzing || (!isVideo && photoFiles.length > 0)}
+                    onClick={() => setCaptureMode('execution')}
+                    className={`px-3 py-1.5 rounded-md text-xs font-medium flex items-center justify-center gap-1.5 transition-colors disabled:opacity-40 ${
+                      normalizedMode === 'execution'
+                        ? 'bg-slate-800 text-cyan-300'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Video className="w-3.5 h-3.5" />
+                    <span>Execução</span>
+                  </button>
+                </div>
+
+                {isVideo && plannedSegments.length > 0 && (
+                  <span className="text-xs font-mono tabular-nums text-slate-400">
+                    {plannedSegments.length === 1
+                      ? '1 bloco leve'
+                      : `${plannedSegments.length} partes (~${Math.round(
+                          plannedSegments.reduce((s, p) => s + p.spanSec, 0) / plannedSegments.length
+                        )}s) · checkpoint ativo`}
+                  </span>
+                )}
               </div>
 
-              {isVideo && plannedSegments.length > 0 && (
-                <span className="text-xs font-mono text-slate-400">
-                  {plannedSegments.length === 1
-                    ? '1 painel leve'
-                    : `${plannedSegments.length} partes com checkpoint`}
-                </span>
-              )}
+              <p className="text-[11px] text-slate-400 leading-snug">
+                {normalizedMode === 'full_round'
+                  ? 'Varre o tapete inteiro (M01–M15), incluindo M10 intacta e bases intercambiáveis — ideal para vídeo do round ou várias fotos da mesa.'
+                  : 'Pontua somente o que o robô ou seus anexos tocaram, moveram ou entregaram no vídeo (ignora peças intocadas).'}
+              </p>
             </div>
 
-            {/* Hidden File & Camera Inputs */}
+            {/* Hidden File, Multi-Photo & Native Camera Inputs */}
             <input
               ref={fileInputRef}
               type="file"
               accept="video/*,image/*"
+              multiple
               disabled={isAnalyzing}
               onChange={handleFileChange}
+              className="hidden"
+            />
+            <input
+              ref={addPhotoInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              disabled={isAnalyzing}
+              onChange={handleAddPhotosChange}
               className="hidden"
             />
             <input
@@ -824,11 +1054,59 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
               className="hidden"
             />
 
-            {/* Media Viewport / Dropzone */}
-            {mediaPreviewUrl ? (
+            {/* Live In-App Camera Recorder */}
+            {isCameraOpen ? (
+              <div className="space-y-3">
+                <div className="relative aspect-video bg-black rounded-lg overflow-hidden border border-slate-700">
+                  <video
+                    ref={liveCameraVideoRef}
+                    muted
+                    playsInline
+                    autoPlay
+                    className="w-full h-full object-cover"
+                  />
+                  <div className="absolute top-3 left-3 flex items-center gap-2 bg-slate-950/85 border border-slate-700 rounded-md px-2.5 py-1 text-xs font-mono tabular-nums text-white">
+                    <Circle
+                      className={`w-2.5 h-2.5 ${
+                        isRecordingLive ? 'text-rose-500 fill-rose-500 animate-pulse' : 'text-slate-400 fill-slate-400'
+                      }`}
+                    />
+                    <span>{isRecordingLive ? `REC ${formatTimeMMSS(recordElapsedSec)}` : 'Câmera pronta'}</span>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  {!isRecordingLive ? (
+                    <button
+                      type="button"
+                      onClick={handleStartLiveRecording}
+                      className="flex-1 py-2 px-4 rounded-lg bg-rose-500 hover:bg-rose-400 text-white font-semibold text-xs flex items-center justify-center gap-2"
+                    >
+                      <Circle className="w-3.5 h-3.5 fill-white" />
+                      <span>Iniciar Gravação do Round</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handleStopLiveRecording}
+                      className="flex-1 py-2 px-4 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs flex items-center justify-center gap-2"
+                    >
+                      <Square className="w-3.5 h-3.5 fill-slate-950" />
+                      <span>Encerrar e Usar Vídeo ({formatTimeMMSS(recordElapsedSec)})</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleCloseLiveCamera}
+                    className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200"
+                  >
+                    Cancelar
+                  </button>
+                </div>
+              </div>
+            ) : mediaPreviewUrl || photoUrls.length > 0 ? (
               <div className="space-y-3">
                 <div className="relative aspect-video bg-black rounded-lg overflow-hidden border border-slate-800">
-                  {isVideo ? (
+                  {isVideo && mediaPreviewUrl ? (
                     <video
                       ref={previewVideoRef}
                       src={mediaPreviewUrl}
@@ -839,18 +1117,60 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
                   ) : (
                     <img
                       ref={previewImgRef}
-                      src={mediaPreviewUrl}
-                      alt="Resultado do tapete"
+                      src={photoUrls[activePhotoIndex] || photoUrls[0] || mediaPreviewUrl || ''}
+                      alt="Foto do tapete BIOGLOW"
                       className="w-full h-full object-contain"
                     />
                   )}
                 </div>
 
+                {/* Multi-Photo Strip when photos are loaded */}
+                {!isVideo && photoUrls.length > 0 && (
+                  <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                    {photoUrls.map((url, idx) => (
+                      <div
+                        key={url}
+                        className={`relative w-16 h-12 rounded-md overflow-hidden border shrink-0 cursor-pointer ${
+                          activePhotoIndex === idx ? 'border-cyan-400' : 'border-slate-700 opacity-75 hover:opacity-100'
+                        }`}
+                        onClick={() => setActivePhotoIndex(idx)}
+                      >
+                        <img src={url} alt={`Ângulo ${idx + 1}`} className="w-full h-full object-cover" />
+                        {!isAnalyzing && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleRemovePhotoAt(idx);
+                            }}
+                            title="Remover foto"
+                            className="absolute top-0.5 right-0.5 w-4 h-4 rounded-sm bg-slate-950/85 text-slate-200 hover:text-rose-400 flex items-center justify-center"
+                          >
+                            <X className="w-2.5 h-2.5" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                    {!isAnalyzing && photoFiles.length < 8 && (
+                      <button
+                        type="button"
+                        onClick={() => addPhotoInputRef.current?.click()}
+                        className="h-12 px-3 rounded-md border border-dashed border-slate-700 hover:border-cyan-400 text-xs text-slate-300 hover:text-cyan-300 shrink-0 flex items-center gap-1"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>+ Foto</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 {/* Metadata & Replace Controls */}
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-                  <div className="flex flex-wrap items-center gap-2 font-mono">
+                  <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
                     <span className="text-slate-200 truncate max-w-[180px] font-sans font-medium">
-                      {mediaFile?.name}
+                      {isVideo
+                        ? mediaFile?.name
+                        : `${photoFiles.length} ${photoFiles.length === 1 ? 'foto do tapete' : 'fotos da mesa'}`}
                     </span>
                     <span>·</span>
                     <span>{mediaSizeMb.toFixed(1)} MB</span>
@@ -874,6 +1194,14 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
+                        onClick={() => void handleOpenLiveCamera()}
+                        className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-medium inline-flex items-center gap-1"
+                      >
+                        <Video className="w-3 h-3 text-rose-400" />
+                        <span>Gravar</span>
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => fileInputRef.current?.click()}
                         className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-medium"
                       >
@@ -891,7 +1219,7 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
                         <Scissors className="w-3.5 h-3.5 text-cyan-400" />
                         <span>Recorte de Tempo Instantâneo (sem espera)</span>
                       </div>
-                      <span className="font-mono text-cyan-300">
+                      <span className="font-mono tabular-nums text-cyan-300">
                         {formatTimeMMSS(trimStartSec)} → {formatTimeMMSS(trimEndSec || videoDuration)} (
                         {formatTimeMMSS(Math.max(1, (trimEndSec || videoDuration) - trimStartSec))})
                       </span>
@@ -906,7 +1234,7 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
                             onClick={() => {
                               if (previewVideoRef.current) previewVideoRef.current.currentTime = trimStartSec;
                             }}
-                            className="text-cyan-400 hover:underline font-mono"
+                            className="text-cyan-400 hover:underline font-mono tabular-nums"
                           >
                             Ver {formatTimeMMSS(trimStartSec)}
                           </button>
@@ -931,7 +1259,7 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
                               const target = trimEndSec || videoDuration;
                               if (previewVideoRef.current) previewVideoRef.current.currentTime = target;
                             }}
-                            className="text-cyan-400 hover:underline font-mono"
+                            className="text-cyan-400 hover:underline font-mono tabular-nums"
                           >
                             Ver {formatTimeMMSS(trimEndSec || videoDuration)}
                           </button>
@@ -957,21 +1285,32 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
               >
                 <Upload className="w-7 h-7 text-cyan-400 mb-3" />
                 <p className="text-sm font-semibold text-white">
-                  Selecionar Vídeo ou Foto da Mesa
+                  Gravar Vídeo, Enviar Round (&gt;1 min) ou Fotos da Mesa
                 </p>
-                <p className="text-xs text-slate-400 mt-1 max-w-sm">
-                  Vídeos longos de 2m30s são divididos em painéis leves e processados com troca automática de chaves caso dê erro 503.
+                <p className="text-xs text-slate-400 mt-1 max-w-md">
+                  Vídeos longos de 1m a 5m são divididos em blocos leves com troca automática de IA e sem perda de progresso. Você também pode enviar até 8 fotos de vários ângulos do tapete.
                 </p>
+                {cameraError && (
+                  <p className="text-[11px] text-amber-300 mt-2">{cameraError}</p>
+                )}
                 <div
                   className="flex flex-wrap items-center justify-center gap-2 mt-4"
                   onClick={(e) => e.stopPropagation()}
                 >
                   <button
                     type="button"
+                    onClick={() => void handleOpenLiveCamera()}
+                    className="px-3.5 py-2 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/50 text-xs font-medium text-rose-200 flex items-center gap-1.5"
+                  >
+                    <Circle className="w-3 h-3 fill-rose-400 text-rose-400" />
+                    <span>Gravar Vídeo</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => fileInputRef.current?.click()}
                     className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-white"
                   >
-                    Escolher Arquivo
+                    Vídeo ou Fotos
                   </button>
                   <button
                     type="button"
@@ -979,7 +1318,7 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
                     className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5"
                   >
                     <Camera className="w-3.5 h-3.5 text-cyan-400" />
-                    <span>Usar Câmera</span>
+                    <span>Câmera Nativa</span>
                   </button>
                 </div>
               </div>
@@ -1185,8 +1524,12 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
                   {activeCheckpoint
                     ? `Continuar Análise (${activeCheckpoint.completedCount}/${activeCheckpoint.totalParts} salvas)`
                     : isVideo
-                    ? 'Calcular Pontos do Vídeo'
-                    : 'Calcular Pontos da Foto'}
+                    ? normalizedMode === 'full_round'
+                      ? 'Analisar Round Completo (Vídeo)'
+                      : 'Analisar Execução (Vídeo)'
+                    : photoFiles.length > 1
+                    ? `Analisar ${photoFiles.length} Fotos do Tapete`
+                    : 'Analisar Foto do Tapete'}
                 </button>
                 <button
                   type="button"
@@ -1230,9 +1573,16 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
                     {copiedSummary ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                     <span>{copiedSummary ? 'Copiado' : 'Copiar'}</span>
                   </button>
-                  {result.modelUsed && (
-                    <p className="font-mono text-[11px] text-slate-500 max-w-[160px] truncate">
-                      {result.modelUsed}
+                  {(result.modelsUsedHistory && result.modelsUsedHistory.length > 0
+                    ? result.modelsUsedHistory.join(' -> ')
+                    : result.modelUsed) && (
+                    <p
+                      title={result.modelsUsedHistory?.join(' -> ') || result.modelUsed}
+                      className="font-mono text-[11px] text-slate-400 max-w-[200px] truncate"
+                    >
+                      {result.modelsUsedHistory && result.modelsUsedHistory.length > 1
+                        ? `${result.modelsUsedHistory.length} IAs: ${result.modelsUsedHistory.join(' → ')}`
+                        : result.modelsUsedHistory?.[0] || result.modelUsed}
                     </p>
                   )}
                 </div>

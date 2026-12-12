@@ -207,10 +207,34 @@ export const DEFAULT_BIOGLOW_RULEBOOK: RulebookKnowledge = {
   },
 };
 
+export const BIOGLOW_MAT_SPATIAL_MAP = [
+  'MAPA DE POSIÇÕES OFICIAL NO TAPETE BIOGLOW (use para localizar sem confundir):',
+  '1. CANTO & LADO ESQUERDO (perto da Área de Lançamento Esquerda / Oeste):',
+  '   - M04 (Folhas da Sorte): Canto Superior Esquerdo — ninho verde com folhas marrons e grilo verde no topo.',
+  '   - M05 (Raízes que se estendem): Topo Esquerdo logo à direita da M04 — tronco vertical com raiz deslizante.',
+  '   - M03 (Vire a Rocha): Borda Esquerda Média — bloco cinza/verde com bandeira lateral vermelha/branca.',
+  '   - M02 (Sementes Explosivas): Centro-Esquerda — haste verde curva (pendúnculo) com até 3 sementes redondas.',
+  '2. CENTRO DO TAPETE & GRANDE ÁRVORE:',
+  '   - M01 (Levantamento com Drone): Parte Inferior Central (próxima à Área de Lançamento Direita) — drone preto/azul no trilho inclinado + placa verde/preta LiDAR + marcador vermelho.',
+  '   - M10 (Micro-habitats sensíveis): Floresta Central (2 pontos: moldura branca com aranha preta + base cinza/marrom com caramujo). JÁ COMEÇA PONTUANDO.',
+  '   - M08 (Emaranhado): Centro Superior na BASE da grande árvore — trepadeira verde articulada que precisa tocar o tapete.',
+  '   - M09 (Plataforma de pesquisa): Centro Superior no TOPO da grande árvore — plataforma bege elevada + armadilha fotográfica + semente solta.',
+  '3. LADO DIREITO (perto da Área de Lançamento Direita / Leste):',
+  '   - M06 (Correria das Formigas Cortadeiras): Topo Direita-Centro — ninho bege com braço branco, formiga tocando ninho e fragmentos dentro.',
+  '   - M07 (Fungo Gigante): Topo Direita ao lado da M06 — trilho branco de micélio que se estende até o limite.',
+  '   - M11 (Janela para o Passado): Centro-Direita — cobertura marrom articulada que abaixa até tocar o tapete.',
+  '   - M12 (Ancião da Floresta): Extremidade Direita — árvore inclinada com bengala vermelha erguida e tirante em volta do poste.',
+  '4. AS 3 BASES INTERCAMBIÁVEIS (encaixe Dual Lock na Mina, Cidade e Fazenda):',
+  '   - M13 (Espécies-chave): Plataforma com árvores jovens içadas após encaixe da peça da equipe.',
+  '   - M14 (Sementes da Renovação): Estação de replantio gradeada com até 3 sementes dentro (5 pts dentro / 10 pts se tocando o tapete).',
+  '   - M15 (Arquitetura Biocêntrica): Prédio com cobertura verde elevada, claraboia azul e escotilha aberta + Bônus Ambiental da base onde está instalado.',
+].join('\n');
+
 export function buildRulebookRefereePromptSection(
   rulebook: RulebookKnowledge,
   dockConfig: MatDockConfig,
-  allowedCodes: string[]
+  allowedCodes: string[],
+  captureMode: 'full_round' | 'execution' = 'full_round'
 ): string {
   const safeRulebook = rulebook || DEFAULT_BIOGLOW_RULEBOOK;
   const codeSet = new Set(allowedCodes.map((c) => c.trim().toUpperCase()));
@@ -244,7 +268,7 @@ export function buildRulebookRefereePromptSection(
         safeRulebook.missions?.[code] || DEFAULT_BIOGLOW_RULEBOOK.missions[code];
       if (!r) return '';
       return [
-        `${code} — ${r.name} [${r.zone}]${r.hasEquipmentConstraint ? ' [RESTRIÇÃO DE EQUIPAMENTO]' : ''}:`,
+        `${code} — ${r.name} [Posição: ${r.zone}]${r.hasEquipmentConstraint ? ' [RESTRIÇÃO DE EQUIPAMENTO]' : ''}:`,
         `  • Estado Inicial: ${r.initialState}`,
         `  • Pontuação Oficial: ${r.scoringRules}`,
         `  • Cuidado / Armadilhas: ${r.commonTraps}`,
@@ -253,12 +277,19 @@ export function buildRulebookRefereePromptSection(
     .filter(Boolean)
     .join('\n');
 
+  const modeRuleFocus =
+    captureMode === 'execution'
+      ? 'MODO EXECUÇÃO (SÓ O QUE O ROBÔ TOCOU/MOVEU): Pontue ESTRITAMENTE as missões que o robô ou seus anexos tocaram, acionaram ou alteraram fisicamente neste trecho. NÃO inclua missões intocadas (como M10 parada no centro) a menos que o robô tenha interagido com ela.'
+      : 'MODO ROUND COMPLETO (TAPETE TODO M01–M15): Varra TODAS as 4 regiões do tapete e TODAS as missões visíveis entre M01 e M15 para automatizar a pontuação inteira da mesa. Se a M10 (aranha/caramujo no centro) estiver visível e intacta em sua posição inicial ao fim, pontue M10 normalmente (10 ou 20 pts)!';
+
   return [
     `LIVRO DE REGRAS OFICIAL FLL BIOGLOW (${
       safeRulebook.source === 'built_in_plus_pdf' && safeRulebook.pdfFileName
         ? `Dossiê Oficial + PDF "${safeRulebook.pdfFileName}"`
         : 'Dossiê Oficial Completo'
     }):`,
+    modeRuleFocus,
+    BIOGLOW_MAT_SPATIAL_MAP,
     'REGRAS GERAIS OBRIGATÓRIAS DO TAPETE E ARBITRAGEM:',
     ...safeRulebook.generalRules.map((g, i) => `${i + 1}. ${g}`),
     ...(dockLines.length > 0
@@ -270,7 +301,7 @@ export function buildRulebookRefereePromptSection(
     ...(safeRulebook.pdfSummaryNotes
       ? [`ATUALIZAÇÕES / NOTAS EXTRAÍDAS DO PDF OFICIAL: ${safeRulebook.pdfSummaryNotes}`]
       : []),
-    'CRITÉRIOS DETALHADOS POR MISSÃO (INICIAL vs FINAL + ARMADILHAS):',
+    'CRITÉRIOS DETALHADOS POR MISSÃO (INICIAL vs FINAL + POSIÇÃO + ARMADILHAS):',
     missionDetails,
     'REGRA DE DÚVIDA VISUAL (OBRIGATÓRIA): Se qualquer condição estiver ambígua pela câmera (ex: peça no limite do tapete, equipamento encostando no fim, semente tocando o chão da M14 ou base da M15 oculta), NÃO invente certeza: defina "needsVerification": true, escreva uma pergunta curta e direta em "verificationQuestion" e informe a regra em "ruleReference".',
   ].join('\n');
@@ -285,7 +316,8 @@ export function applyRulebookConsistencyChecks(
     verificationQuestion?: string;
     ruleReference?: string;
   },
-  dockConfig?: MatDockConfig
+  dockConfig?: MatDockConfig,
+  captureMode: 'full_round' | 'execution' = 'full_round'
 ): {
   estimatedScore: number;
   needsVerification: boolean;
@@ -298,6 +330,20 @@ export function applyRulebookConsistencyChecks(
   let verificationQuestion = mission.verificationQuestion?.trim() || undefined;
   let ruleReference = mission.ruleReference?.trim() || undefined;
   const ev = String(mission.evidenceDescription || '').toLowerCase();
+
+  // In Execution mode, M10 only stays scored if the robot actually interacted with it (otherwise flag!)
+  if (
+    captureMode === 'execution' &&
+    code === 'M10' &&
+    score > 0 &&
+    (ev.includes('intact') || ev.includes('inicial') || ev.includes('não toc') || ev.includes('nao toc') || ev.includes('sem intera'))
+  ) {
+    needsVerification = true;
+    verificationQuestion =
+      verificationQuestion ||
+      'No modo Execução, o robô realmente tocou/atuou na M10 ou ela apenas começou pronta sem ação do robô?';
+    ruleReference = ruleReference || 'Modo Execução — Pontua apenas o que o robô tocou/alterou';
+  }
 
   // M07 opponent-table bonus sanity check in solo training
   if (code === 'M07' && score === 30 && !ev.includes('advers') && !ev.includes('outra mesa')) {
@@ -315,7 +361,6 @@ export function applyRulebookConsistencyChecks(
     if (score === 40) {
       ruleReference = ruleReference || `M15 na base ${DOCK_LABELS[loc]}: ${dockRuleText}`;
     } else if (score >= 20 && !needsVerification) {
-      // Remind if base bonus condition might apply/disapply
       ruleReference = ruleReference || `Base M15: ${DOCK_LABELS[loc]}`;
     }
   } else if (code === 'M15' && score === 40 && (!dockConfig || dockConfig.m15 === 'auto')) {

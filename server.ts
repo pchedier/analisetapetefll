@@ -953,6 +953,7 @@ const EXCLUDED_MODEL_KEYWORDS = [
 const PREFERRED_MODEL_ORDER = [
   'gemini-4-hydrogen',
   'gemini-3.5-flash',
+  'gemini-3.5-flash-lite',
   'gemini-3.1-flash',
   'gemini-3.1-flash-lite',
   'gemini-3.1-flash-lite-preview',
@@ -1006,6 +1007,7 @@ function rankAndFilterGeminiModels(rawModels: any[]): string[] {
 const DEFAULT_SERVER_FALLBACK_MODELS = [
   'gemini-4-hydrogen',
   'gemini-3.5-flash',
+  'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
   'gemini-2.5-flash',
   'gemma-3-27b-it',
@@ -1227,6 +1229,12 @@ app.post('/api/ai/gemini/generate-part', async (req: Request, res: Response): Pr
     const allowedCodesList: string[] = Array.isArray(req.body?.allowedCodesList)
       ? req.body.allowedCodesList.map((c: any) => String(c).trim().toUpperCase()).filter(Boolean).slice(0, 20)
       : [];
+    const rawCaptureMode = String(req.body?.captureMode || 'full_round').toLowerCase();
+    const isExecutionMode = rawCaptureMode === 'execution' || rawCaptureMode === 'robot_action';
+
+    const modeSystemClause = isExecutionMode
+      ? 'MODO EXECUÇÃO DO ROBÔ: pontue EXCLUSIVAMENTE missões onde você vê evidência direta de que o robô ou seus anexos tocaram, moveram, acionaram ou alteraram modelos entre o estado inicial e o final. NÃO inclua missões intocadas (como M10 parada intacta).'
+      : 'MODO ROUND COMPLETO (TAPETE INTEIRO): faça uma varredura completa das 4 regiões do tapete (Oeste, Centro/Árvore, Leste e Bases Intercambiáveis Mina/Cidade/Fazenda) em fotos ou vídeos e liste TODAS as missões pontuadas visíveis dentro da lista permitida, incluindo M10 se a aranha e o caracol estiverem intactos na posição inicial.';
 
     const aiClient = createServerGeminiClient(resolvedKey);
     const isGemma = rawModel.startsWith('gemma-');
@@ -1234,7 +1242,7 @@ app.post('/api/ai/gemini/generate-part', async (req: Request, res: Response): Pr
     const buildConfig = (advanced: boolean) => {
       if (isGemma) return { temperature: 0.1 };
       const cfg: any = {
-        systemInstruction: `Você é o Árbitro Chefe oficial da FIRST LEGO League (Temporada BIOGLOW), rigorosamente treinado no Livro de Regras do Robot Game. Inspecione TODAS as zonas do tapete (Esquerda, Topo-Esquerda, Centro, Topo-Direita, Direita e Bases Intercambiáveis Mina/Cidade/Fazenda) comparando estado inicial vs estado final e a ação do robô. NÃO pare nas primeiras 1 ou 2 missões — identifique TODAS as missões visivelmente realizadas dentro de: [${allowedCodesList.join(', ')}]. Aplique exatamente os critérios de toque no tapete, restrição de equipamento, estado inicial e bônus das bases intercambiáveis. Quando houver dúvida visual real (ex.: contato limite com o tapete, equipamento encostando no fim ou base oculta), defina needsVerification = true com uma verificationQuestion objetiva em português e cite a regra em ruleReference. Retorne estritamente JSON válido.`,
+        systemInstruction: `Você é o Árbitro Chefe oficial da FIRST LEGO League (Temporada BIOGLOW), rigorosamente treinado no Livro de Regras do Robot Game e na posição exata de cada modelo no tapete. ${modeSystemClause} NÃO pare nas primeiras 1 ou 2 missões — avalie todas as missões visíveis dentro de: [${allowedCodesList.join(', ')}]. Aplique exatamente os critérios de toque no tapete, restrição de equipamento, estado inicial e bônus das bases intercambiáveis. Quando houver dúvida visual real (ex.: contato limite com o tapete, equipamento encostando no fim ou base oculta), defina needsVerification = true com uma verificationQuestion objetiva em português e cite a regra em ruleReference. Retorne estritamente JSON válido.`,
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -1292,7 +1300,7 @@ app.post('/api/ai/gemini/generate-part', async (req: Request, res: Response): Pr
       return cfg;
     };
 
-    const modelTimeoutMs = rawModel.includes('3.8-flash') ? 18000 : 38000;
+    const modelTimeoutMs = rawModel.includes('3.8-flash') ? 22000 : 48000;
     const timeoutPromise = new Promise((_, reject) =>
       setTimeout(
         () => reject(new Error(`Tempo limite (${Math.round(modelTimeoutMs / 1000)}s) no modelo ${rawModel}`)),
