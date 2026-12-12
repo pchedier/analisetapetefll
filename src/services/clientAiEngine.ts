@@ -953,28 +953,50 @@ async function extractVideoSegmentKeyframesBatch(
     signal?.addEventListener('abort', abortHandler, { once: true });
 
     let started = false;
+    let zeroTrackTimer: number | null = null;
+    const clearTimers = () => {
+      window.clearTimeout(loadGuardTimer);
+      if (zeroTrackTimer !== null) {
+        window.clearTimeout(zeroTrackTimer);
+        zeroTrackTimer = null;
+      }
+    };
+
     const loadGuardTimer = window.setTimeout(() => {
       if (settled || started) return;
       settled = true;
+      clearTimers();
       signal?.removeEventListener('abort', abortHandler);
       cleanup();
-      reject(new Error('O navegador demorou para abrir este vídeo (>30s). Tente outro formato MP4 padrão.'));
-    }, 30000);
+      reject(new Error('O navegador demorou para abrir este vídeo (>12s). Usando conversor do servidor.'));
+    }, 12000);
 
     video.onerror = () => {
       if (settled) return;
       settled = true;
-      window.clearTimeout(loadGuardTimer);
+      clearTimers();
       signal?.removeEventListener('abort', abortHandler);
       cleanup();
-      reject(new Error('O navegador não conseguiu decodificar este vídeo (codec não suportado). Tente MP4 H.264.'));
+      reject(new Error('O navegador não conseguiu decodificar este vídeo (codec não suportado).'));
     };
 
     const runBatch = async () => {
       if (settled || started) return;
+      if (video.readyState >= 1 && (video.videoWidth <= 0 || video.videoHeight <= 0) && zeroTrackTimer === null) {
+        zeroTrackTimer = window.setTimeout(() => {
+          if (settled || started) return;
+          if (video.videoWidth <= 0 || video.videoHeight <= 0) {
+            settled = true;
+            clearTimers();
+            signal?.removeEventListener('abort', abortHandler);
+            cleanup();
+            reject(new Error('Codec de vídeo sem imagem visível no navegador (videoWidth=0).'));
+          }
+        }, 2500);
+      }
       if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) return;
       started = true;
-      window.clearTimeout(loadGuardTimer);
+      clearTimers();
 
       try {
         try {
@@ -1084,6 +1106,132 @@ async function extractVideoSegmentKeyframesBatch(
     video.load();
     if (video.readyState >= 2) void runBatch();
   });
+}
+
+async function extractVideoFramesViaServer(params: {
+  file: File;
+  trimStartSec?: number;
+  trimEndSec?: number;
+  fallbackDurationSec?: number;
+  captureMode: CaptureAnalysisMode;
+  signal?: AbortSignal;
+  onProgress: (percent: number, message: string) => void;
+}): Promise<{
+  durationSec: number;
+  segments: Array<{
+    index: number;
+    startSec: number;
+    endSec: number;
+    frames: Array<{ timestampSec: number; base64Data: string }>;
+  }>;
+}> {
+  const { file, trimStartSec = 0, trimEndSec = 0, fallbackDurationSec = 0, captureMode, signal, onProgress } = params;
+  const DIRECT_LIMIT_BYTES = 16 * 1024 * 1024;
+  const CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
+
+  const abortCheck = () => {
+    if (signal?.aborted) throw new Error('ABORTED');
+  };
+
+  let response: Response;
+  const ctrl = new AbortController();
+  const relay = () => ctrl.abort();
+  signal?.addEventListener('abort', relay, { once: true });
+  const timeoutId = window.setTimeout(() => ctrl.abort(), 150000);
+
+  try {
+    if (file.size <= DIRECT_LIMIT_BYTES) {
+      onProgress(20, 'Extraindo quadros no servidor FFmpeg (compatibilidade universal)...');
+      const fd = new FormData();
+      fd.append('media', file);
+      fd.append('trimStartSec', String(trimStartSec));
+      fd.append('trimEndSec', String(trimEndSec));
+      fd.append('fallbackDurationSec', String(fallbackDurationSec));
+      fd.append('captureMode', captureMode);
+      response = await fetch('./api/video/extract-frames', {
+        method: 'POST',
+        body: fd,
+        signal: ctrl.signal,
+      });
+    } else {
+      abortCheck();
+      onProgress(18, 'Preparando envio seguro do vídeo para o servidor FFmpeg...');
+      const initRes = await fetch('./api/ai/upload/init', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileName: file.name || 'video.mp4',
+          mimeType: file.type || 'video/mp4',
+        }),
+        signal: ctrl.signal,
+      });
+      const initJson = await initRes.json().catch(() => ({}));
+      if (!initRes.ok || !initJson?.uploadId) {
+        throw new Error(initJson?.error || 'Falha ao iniciar envio do vídeo para o servidor.');
+      }
+
+      const uploadId = String(initJson.uploadId);
+      const totalBytes = file.size;
+      let offset = 0;
+      while (offset < totalBytes) {
+        abortCheck();
+        const end = Math.min(totalBytes, offset + CHUNK_SIZE_BYTES);
+        const slice = file.slice(offset, end);
+        const pctSend = 18 + Math.round((offset / Math.max(1, totalBytes)) * 8);
+        const mbSent = Math.round((offset / (1024 * 1024)) * 10) / 10;
+        const mbTot = Math.round((totalBytes / (1024 * 1024)) * 10) / 10;
+        onProgress(pctSend, `Enviando vídeo ao servidor FFmpeg (${mbSent}/${mbTot} MB)...`);
+
+        const chunkFd = new FormData();
+        chunkFd.append('uploadId', uploadId);
+        chunkFd.append('chunk', slice, `chunk_${offset}.bin`);
+
+        const chunkRes = await fetch('./api/ai/upload/chunk', {
+          method: 'POST',
+          body: chunkFd,
+          signal: ctrl.signal,
+        });
+        const chunkJson = await chunkRes.json().catch(() => ({}));
+        if (!chunkRes.ok) {
+          throw new Error(chunkJson?.error || 'Falha ao enviar parte do vídeo para FFmpeg.');
+        }
+        offset = end;
+      }
+
+      onProgress(28, 'Decodificando vídeo com FFmpeg no servidor...');
+      response = await fetch('./api/video/extract-frames', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          uploadId,
+          trimStartSec,
+          trimEndSec,
+          fallbackDurationSec,
+          captureMode,
+        }),
+        signal: ctrl.signal,
+      });
+    }
+
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !Array.isArray(data?.segments) || data.segments.length === 0) {
+      throw new Error(data?.error || `Falha ao extrair quadros do vídeo no servidor (HTTP ${response.status}).`);
+    }
+
+    return {
+      durationSec: Number(data.durationSec) || fallbackDurationSec || 30,
+      segments: data.segments,
+    };
+  } catch (err: any) {
+    if (signal?.aborted) throw new Error('ABORTED');
+    if (err?.name === 'AbortError') {
+      throw new Error('Tempo limite excedido ao processar vídeo no servidor FFmpeg.');
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timeoutId);
+    signal?.removeEventListener('abort', relay);
+  }
 }
 
 async function stitchFramesIntoStoryboard(
@@ -2198,48 +2346,76 @@ ${compactGuide}
       completedPartsCount: 1,
       pendingPartsCount: 0,
       resumedPartsCount: 0,
+      resolvedVideoDurationSec: undefined as number | undefined,
     };
   }
 
-  // 2. VIDEO PATH (Optimized Storyboard Segmentation + Cross-Key Lossless Checkpoints)
+  // 2. VIDEO PATH (Optimized Storyboard Segmentation + Automatic Server FFmpeg Rescue + Checkpoints)
   onProgress(16, 'Lendo duração e trecho selecionado...');
-  const probedDur = params.videoDuration > 0 ? params.videoDuration : await probeBrowserVideoDuration(mediaFile);
-  const totalDur = Math.max(2, probedDur || 30);
-  const trimStart = Math.max(0, Math.min(params.trimStartSec ?? 0, totalDur - 1));
-  const trimEnd =
+  const browserProbedDur = params.videoDuration > 0 ? params.videoDuration : await probeBrowserVideoDuration(mediaFile);
+  let totalDur = Math.max(2, browserProbedDur || 30);
+  let trimStart = Math.max(0, Math.min(params.trimStartSec ?? 0, totalDur - 1));
+  let trimEnd =
     params.trimEndSec !== undefined && params.trimEndSec > trimStart
       ? Math.min(totalDur, params.trimEndSec)
       : totalDur;
 
-  const segments = computeVideoSegments({
+  let segments = computeVideoSegments({
     totalDurationSec: totalDur,
     trimStartSec: trimStart,
     trimEndSec: trimEnd,
     captureMode: normalizedMode,
   });
 
-  const baseKey = buildVideoCheckpointBaseKey(
+  const buildVideoContextForDuration = (durSec: number) => {
+    const tStart = Math.max(0, Math.min(params.trimStartSec ?? 0, durSec - 1));
+    const tEnd =
+      params.trimEndSec !== undefined && params.trimEndSec > tStart
+        ? Math.min(durSec, params.trimEndSec)
+        : durSec;
+    const segs = computeVideoSegments({
+      totalDurationSec: durSec,
+      trimStartSec: tStart,
+      trimEndSec: tEnd,
+      captureMode: normalizedMode,
+    });
+    const bKey = buildVideoCheckpointBaseKey(
+      mediaFile,
+      cleanedInformed,
+      normalizedMode,
+      tStart,
+      tEnd,
+      effectiveDockConfig
+    );
+    const ckKey = `${bKey}|${segs.length}`;
+    return { tStart, tEnd, segs, ckKey };
+  };
+
+  let checkpointKey = `${buildVideoCheckpointBaseKey(
     mediaFile,
     cleanedInformed,
     normalizedMode,
     trimStart,
     trimEnd,
     effectiveDockConfig
-  );
-  const checkpointKey = `${baseKey}|${segments.length}`;
+  )}|${segments.length}`;
 
   if (params.resetCheckpoint) {
     deleteCheckpointFromStorage(checkpointKey);
   }
 
-  const storedAll = readCheckpointMapFromStorage();
-  const existingRecord = memoryCheckpoints.get(checkpointKey) || storedAll[checkpointKey];
   const completedMap = new Map<number, PersistedSegmentResult>();
-  if (existingRecord && existingRecord.totalParts === segments.length) {
-    for (const seg of existingRecord.segments) {
-      completedMap.set(seg.index, seg);
+  const hydrateCheckpoint = (ckKey: string, expectedTotalParts: number) => {
+    completedMap.clear();
+    const storedAll = readCheckpointMapFromStorage();
+    const existingRecord = memoryCheckpoints.get(ckKey) || storedAll[ckKey];
+    if (existingRecord && existingRecord.totalParts === expectedTotalParts) {
+      for (const seg of existingRecord.segments) {
+        completedMap.set(seg.index, seg);
+      }
     }
-  }
+  };
+  hydrateCheckpoint(checkpointKey, segments.length);
 
   const partResults: Array<{ startSec: number; endSec: number; successfulModel?: string; sanitized: SanitizedSegmentAnalysis }> = [];
   const failedSegments: string[] = [];
@@ -2257,14 +2433,38 @@ ${compactGuide}
     writeCheckpointToStorage(rec);
   };
 
-  // Pre-extract all uncached segment frames in ONE video decoder load for long (>1m) videos!
-  const isSingleSegment = segments.length === 1;
-  const partFrameCount = isSingleSegment ? 12 : 8;
+  const applyServerExtractedFrames = (serverRes: {
+    durationSec: number;
+    segments: Array<{ index: number; startSec: number; endSec: number; frames: Array<{ timestampSec: number; base64Data: string }> }>;
+  }) => {
+    totalDur = Math.max(2, serverRes.durationSec || totalDur);
+    const updatedCtx = buildVideoContextForDuration(totalDur);
+    trimStart = updatedCtx.tStart;
+    trimEnd = updatedCtx.tEnd;
+    segments = updatedCtx.segs;
+    checkpointKey = updatedCtx.ckKey;
+    if (params.resetCheckpoint) {
+      deleteCheckpointFromStorage(checkpointKey);
+    }
+    hydrateCheckpoint(checkpointKey, segments.length);
+
+    const frameCountNow = segments.length === 1 ? 12 : 8;
+    for (const sSeg of serverRes.segments) {
+      if (sSeg.frames && sSeg.frames.length > 0) {
+        const fKey = `${checkpointKey}|hd4|${sSeg.index}|${frameCountNow}`;
+        memoryFrameCache.set(fKey, sSeg.frames);
+      }
+    }
+  };
+
+  // Pre-extract all uncached segment frames in ONE video decoder load (or seamlessly via server FFmpeg!)
+  let isSingleSegment = segments.length === 1;
+  let partFrameCount = isSingleSegment ? 12 : 8;
   const partCols = 4;
-  const partCellWidth = isSingleSegment ? 380 : 340;
-  const partStoryboardQuality = isSingleSegment ? 0.76 : 0.72;
-  const partTargetWidth = isSingleSegment ? 760 : 660;
-  const partJpegQuality = isSingleSegment ? 0.78 : 0.72;
+  let partCellWidth = isSingleSegment ? 380 : 340;
+  let partStoryboardQuality = isSingleSegment ? 0.76 : 0.72;
+  let partTargetWidth = isSingleSegment ? 760 : 660;
+  let partJpegQuality = isSingleSegment ? 0.78 : 0.72;
 
   const missingExtractTasks = segments
     .filter((seg) => !completedMap.has(seg.index))
@@ -2280,30 +2480,67 @@ ${compactGuide}
     });
 
   if (missingExtractTasks.length > 0) {
-    const batchFrames = await extractVideoSegmentKeyframesBatch(
-      mediaFile,
-      missingExtractTasks,
-      signal,
-      partTargetWidth,
-      partJpegQuality,
-      (taskIdx, totalTasks) => {
-        const pct = 18 + Math.round(((taskIdx + 0.5) / Math.max(1, totalTasks)) * 14);
-        onProgress(
-          pct,
-          totalTasks === 1
-            ? `Extraindo ${partFrameCount} quadros HD...`
-            : `Preparando quadros da Parte ${taskIdx + 1}/${totalTasks}...`,
-          {
-            currentPart: taskIdx + 1,
-            totalParts: segments.length,
-            completedParts: completedMap.size,
+    let needsServerFfmpeg = browserProbedDur <= 0 && health.hasServer;
+    if (!needsServerFfmpeg) {
+      try {
+        const batchFrames = await extractVideoSegmentKeyframesBatch(
+          mediaFile,
+          missingExtractTasks,
+          signal,
+          partTargetWidth,
+          partJpegQuality,
+          (taskIdx, totalTasks) => {
+            const pct = 18 + Math.round(((taskIdx + 0.5) / Math.max(1, totalTasks)) * 14);
+            onProgress(
+              pct,
+              totalTasks === 1
+                ? `Extraindo ${partFrameCount} quadros HD...`
+                : `Preparando quadros da Parte ${taskIdx + 1}/${totalTasks}...`,
+              {
+                currentPart: taskIdx + 1,
+                totalParts: segments.length,
+                completedParts: completedMap.size,
+              }
+            );
           }
         );
+        batchFrames.forEach((fList, fKey) => {
+          if (fList.length > 0) memoryFrameCache.set(fKey, fList);
+        });
+      } catch (browserDecodeErr: any) {
+        if (signal?.aborted || String(browserDecodeErr?.message || '') === 'ABORTED') {
+          throw new Error('ABORTED');
+        }
+        if (!health.hasServer) {
+          throw browserDecodeErr;
+        }
+        needsServerFfmpeg = true;
       }
-    );
-    batchFrames.forEach((fList, fKey) => {
-      if (fList.length > 0) memoryFrameCache.set(fKey, fList);
-    });
+    }
+
+    if (needsServerFfmpeg) {
+      const serverExtracted = await extractVideoFramesViaServer({
+        file: mediaFile,
+        trimStartSec: params.trimStartSec ?? 0,
+        trimEndSec: params.trimEndSec ?? 0,
+        fallbackDurationSec: browserProbedDur,
+        captureMode: normalizedMode,
+        signal,
+        onProgress: (pct, msg) =>
+          onProgress(pct, msg, {
+            currentPart: 1,
+            totalParts: segments.length,
+            completedParts: completedMap.size,
+          }),
+      });
+      applyServerExtractedFrames(serverExtracted);
+      isSingleSegment = segments.length === 1;
+      partFrameCount = isSingleSegment ? 12 : 8;
+      partCellWidth = isSingleSegment ? 380 : 340;
+      partStoryboardQuality = isSingleSegment ? 0.76 : 0.72;
+      partTargetWidth = isSingleSegment ? 760 : 660;
+      partJpegQuality = isSingleSegment ? 0.78 : 0.72;
+    }
   }
 
   for (let i = 0; i < segments.length; i++) {
@@ -2345,15 +2582,32 @@ ${compactGuide}
 
     let frames = memoryFrameCache.get(frameKey);
     if (!frames || frames.length === 0) {
-      frames = await extractVideoSegmentKeyframes(
-        mediaFile,
-        seg.startSec,
-        seg.endSec,
-        frameCount,
-        signal,
-        partTargetWidth,
-        partJpegQuality
-      );
+      try {
+        frames = await extractVideoSegmentKeyframes(
+          mediaFile,
+          seg.startSec,
+          seg.endSec,
+          frameCount,
+          signal,
+          partTargetWidth,
+          partJpegQuality
+        );
+      } catch (segDecodeErr: any) {
+        if (signal?.aborted || String(segDecodeErr?.message || '') === 'ABORTED' || !health.hasServer) {
+          throw segDecodeErr;
+        }
+        const singleRescue = await extractVideoFramesViaServer({
+          file: mediaFile,
+          trimStartSec: seg.startSec,
+          trimEndSec: seg.endSec,
+          fallbackDurationSec: totalDur,
+          captureMode: normalizedMode,
+          signal,
+          onProgress: (pct, msg) => onProgress(pct, msg, { currentPart: i + 1, totalParts: segments.length }),
+        });
+        frames = singleRescue.segments.flatMap((s) => s.frames);
+        if (!frames || frames.length === 0) throw segDecodeErr;
+      }
       memoryFrameCache.set(frameKey, frames);
     }
 
@@ -2497,5 +2751,6 @@ ${compactGuide}
     completedPartsCount: partResults.length,
     pendingPartsCount: failedSegments.length,
     resumedPartsCount: resumedCount,
+    resolvedVideoDurationSec: Math.round(totalDur),
   };
 }

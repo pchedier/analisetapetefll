@@ -15,6 +15,7 @@ import { BIOGLOW_OFFICIAL_MISSIONS } from './src/data/bioglowMissions.ts';
 import { DEFAULT_BIOGLOW_RULEBOOK } from './src/data/bioglowRulebook.ts';
 import type { RulebookKnowledge } from './src/types/fll.ts';
 import { TEAM_DRIVE_GABARITO_URL } from './src/data/teamConfig.ts';
+import { computeVideoSegments, type CaptureAnalysisMode } from './src/utils/aiFailoverPlan.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -1596,6 +1597,167 @@ async function extractStoryboardWithFfmpeg(
   }
 }
 
+async function probeOrFallbackDuration(
+  inputPath: string,
+  probe: VideoProbeInfo | null
+): Promise<number> {
+  if (probe?.durationSec && probe.durationSec > 0) return probe.durationSec;
+  try {
+    const res = await execFileAsync(
+      'ffmpeg',
+      ['-i', inputPath, '-f', 'null', '-'],
+      { timeout: 20000, maxBuffer: 2 * 1024 * 1024 }
+    ).catch((err: any) => ({ stdout: err?.stdout || '', stderr: err?.stderr || '' }));
+    const stderr = String(res?.stderr || '');
+    const matches = Array.from(stderr.matchAll(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/g));
+    const last = matches[matches.length - 1];
+    if (last) {
+      const hrs = Number(last[1]) || 0;
+      const mins = Number(last[2]) || 0;
+      const secs = Number(last[3]) || 0;
+      const total = hrs * 3600 + mins * 60 + secs;
+      if (isFinite(total) && total > 0) return total;
+    }
+  } catch {
+    // ignore fallback duration failure
+  }
+  return 0;
+}
+
+async function extractSingleFrameWithFfmpeg(
+  inputPath: string,
+  seekSec: number,
+  widthPx = 680
+): Promise<string | null> {
+  const safeSeek = Math.max(0, Number(seekSec) || 0);
+  const scaleExpr = `scale='min(${widthPx},iw)':-2`;
+
+  const tryFastSeek = async (t: number): Promise<string | null> => {
+    try {
+      const { stdout } = await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-ss',
+          t.toFixed(2),
+          '-i',
+          inputPath,
+          '-frames:v',
+          '1',
+          '-vf',
+          scaleExpr,
+          '-q:v',
+          '5',
+          '-f',
+          'image2pipe',
+          '-vcodec',
+          'mjpeg',
+          'pipe:1',
+        ],
+        { encoding: 'buffer', maxBuffer: 4 * 1024 * 1024, timeout: 14000 }
+      );
+      if (Buffer.isBuffer(stdout) && stdout.length > 800) {
+        return stdout.toString('base64');
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  const first = await tryFastSeek(safeSeek);
+  if (first) return first;
+  if (safeSeek > 0.6) {
+    const earlier = await tryFastSeek(Math.max(0, safeSeek - 0.8));
+    if (earlier) return earlier;
+  }
+  return null;
+}
+
+async function extractSegmentFramesBatchFfmpeg(
+  inputPath: string,
+  seg: { index: number; startSec: number; endSec: number },
+  safeDur: number,
+  targetFrames: number,
+  widthPx = 680
+): Promise<Array<{ timestampSec: number; base64Data: string }>> {
+  const rawStart = Math.max(0, Math.min(seg.startSec, safeDur - 0.4));
+  const clampedStart = rawStart === 0 && safeDur > 2 ? 0.12 : rawStart;
+  const clampedEnd = Math.max(clampedStart + 0.5, Math.min(seg.endSec, safeDur));
+  const span = clampedEnd - clampedStart;
+  const frameCount = Math.max(2, Math.min(targetFrames, Math.ceil(span / 1.5) + 1));
+  const step = frameCount > 1 ? span / (frameCount - 1) : 0;
+
+  const timestamps: number[] = [];
+  for (let i = 0; i < frameCount; i++) {
+    timestamps.push(Math.min(Math.max(0, safeDur - 0.2), clampedStart + i * step));
+  }
+
+  const fastResults = await mapWithConcurrency(timestamps, 3, async (ts) => {
+    const b64 = await extractSingleFrameWithFfmpeg(inputPath, ts, widthPx);
+    return b64 ? { timestampSec: ts, base64Data: b64 } : null;
+  });
+
+  const validFast = fastResults.filter(
+    (item): item is { timestampSec: number; base64Data: string } => Boolean(item)
+  );
+  if (validFast.length >= 2) {
+    return validFast;
+  }
+
+  // Fallback sequential fps decode (handles broken/missing keyframe indices in weird containers)
+  const resolvedUploadDir = path.resolve(uploadDir);
+  const framesDir = path.resolve(
+    resolvedUploadDir,
+    `ff_frames_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`
+  );
+  if (!framesDir.startsWith(resolvedUploadDir + path.sep)) {
+    return validFast;
+  }
+  fs.mkdirSync(framesDir, { recursive: true });
+  try {
+    const fps = Math.max(0.15, Math.min(4, frameCount / Math.max(1, span)));
+    const outPattern = path.join(framesDir, 'f_%02d.jpg');
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-i',
+        inputPath,
+        '-ss',
+        clampedStart.toFixed(2),
+        '-t',
+        span.toFixed(2),
+        '-vf',
+        `fps=${fps.toFixed(4)},scale='min(${widthPx},iw)':-2`,
+        '-frames:v',
+        String(frameCount),
+        '-q:v',
+        '5',
+        outPattern,
+      ],
+      { timeout: 35000 }
+    );
+    const files = (await fs.promises.readdir(framesDir)).filter((f) => f.endsWith('.jpg')).sort();
+    const extracted: Array<{ timestampSec: number; base64Data: string }> = [];
+    for (let i = 0; i < files.length; i++) {
+      const fPath = path.resolve(framesDir, files[i]);
+      if (!fPath.startsWith(framesDir + path.sep)) continue;
+      const buf = await fs.promises.readFile(fPath);
+      if (buf.length > 800) {
+        const approxTs = Math.min(safeDur - 0.1, clampedStart + i * step);
+        extracted.push({ timestampSec: approxTs, base64Data: buf.toString('base64') });
+      }
+    }
+    return extracted.length > 0 ? extracted : validFast;
+  } catch (err: any) {
+    console.warn('[FrancoDroid FFmpeg Fallback Batch] Erro:', err?.message);
+    return validFast;
+  } finally {
+    fs.promises.rm(framesDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 function buildReferenceImagesFromStored(
   storedGab: Record<string, any>,
   allowedCodes: string[]
@@ -2798,6 +2960,12 @@ app.post(
       }
 
       const chunkBuf = await fs.promises.readFile(req.file.path);
+      const MAX_CHUNKED_UPLOAD_BYTES = 500 * 1024 * 1024;
+      if (session.totalBytesReceived + chunkBuf.byteLength > MAX_CHUNKED_UPLOAD_BYTES) {
+        if (tempChunkPath) fs.promises.unlink(tempChunkPath).catch(() => {});
+        res.status(413).json({ error: 'O vídeo ultrapassa o limite máximo de 500 MB.' });
+        return;
+      }
       await fs.promises.appendFile(session.filePath, chunkBuf);
       session.totalBytesReceived += chunkBuf.byteLength;
       if (tempChunkPath) fs.promises.unlink(tempChunkPath).catch(() => {});
@@ -2958,9 +3126,133 @@ app.delete('/api/ai/jobs/:jobId', (req: Request, res: Response): void => {
   res.json({ success: true });
 });
 
+// Universal Server-Side FFmpeg Keyframe Extraction (Rescues iPhone HEVC/.mov, MKV, AVI, WebM or black-frame browser decodes)
+app.post('/api/video/extract-frames', handleMediaUpload, async (req: Request, res: Response): Promise<void> => {
+  const resolvedUploadDir = path.resolve(uploadDir);
+  let inputPath: string | null = null;
+
+  try {
+    const rawBody = req.body || {};
+    const uploadId = String(rawBody.uploadId || '').trim();
+    if (req.file?.path) {
+      inputPath = req.file.path;
+    } else if (uploadId) {
+      const sess = pendingUploads.get(uploadId);
+      if (sess) {
+        const candidatePath = path.resolve(sess.filePath);
+        if (
+          candidatePath.startsWith(resolvedUploadDir + path.sep) &&
+          fs.existsSync(candidatePath) &&
+          sess.totalBytesReceived > 0
+        ) {
+          pendingUploads.delete(uploadId);
+          inputPath = candidatePath;
+        }
+      }
+    }
+
+    if (!inputPath || !path.resolve(inputPath).startsWith(resolvedUploadDir + path.sep)) {
+      res.status(400).json({ error: 'Nenhum vídeo válido foi enviado para extração.' });
+      return;
+    }
+
+    const probe = await probeVideoWithFfprobe(inputPath);
+    if (!probe || !probe.hasVideo) {
+      res.status(422).json({
+        error: 'Este arquivo não contém uma trilha de vídeo decodificável pelo FFmpeg.',
+      });
+      return;
+    }
+
+    const fallbackHintDur = Math.max(0, Number(rawBody.fallbackDurationSec) || 0);
+    const measuredDur = await probeOrFallbackDuration(inputPath, probe);
+    const totalDurationSec = Math.max(2, measuredDur || fallbackHintDur || 30);
+
+    const trimStartSec = Math.max(0, Number(rawBody.trimStartSec) || 0);
+    const rawTrimEnd = Number(rawBody.trimEndSec);
+    const trimEndSec = isFinite(rawTrimEnd) && rawTrimEnd > trimStartSec ? rawTrimEnd : totalDurationSec;
+    const rawMode = String(rawBody.captureMode || 'full_round') as CaptureAnalysisMode;
+
+    const segments = computeVideoSegments({
+      totalDurationSec,
+      trimStartSec,
+      trimEndSec,
+      captureMode: rawMode,
+    });
+
+    const targetFrames = segments.length === 1 ? 12 : 8;
+    const widthPx = segments.length === 1 ? 760 : 660;
+
+    const extractedSegments: Array<{
+      index: number;
+      startSec: number;
+      endSec: number;
+      frames: Array<{ timestampSec: number; base64Data: string }>;
+    }> = [];
+
+    for (const seg of segments) {
+      const frames = await extractSegmentFramesBatchFfmpeg(
+        inputPath,
+        seg,
+        totalDurationSec,
+        targetFrames,
+        widthPx
+      );
+      extractedSegments.push({
+        index: seg.index,
+        startSec: seg.startSec,
+        endSec: seg.endSec,
+        frames,
+      });
+    }
+
+    const totalExtracted = extractedSegments.reduce((acc, s) => acc + s.frames.length, 0);
+    if (totalExtracted === 0) {
+      res.status(422).json({
+        error: 'O servidor FFmpeg não conseguiu extrair quadros válidos deste vídeo.',
+      });
+      return;
+    }
+
+    res.json({
+      success: true,
+      durationSec: Number(totalDurationSec.toFixed(2)),
+      width: probe.width,
+      height: probe.height,
+      codecName: probe.codecName,
+      segments: extractedSegments,
+    });
+  } catch (err: any) {
+    console.error('[FrancoDroid /api/video/extract-frames]:', err?.message || err);
+    res.status(500).json({
+      error: err?.message || 'Erro interno ao processar vídeo no servidor FFmpeg.',
+    });
+  } finally {
+    if (inputPath) {
+      fs.promises.unlink(inputPath).catch(() => {});
+    }
+  }
+});
+
 // Configure Vite middleware in development or serve static in production
 async function startServer() {
   if (!isProd) {
+    // Replace any lingering VitePWA dev-sw.js in user browsers so stale cached JS never persists
+    app.get('/dev-sw.js', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.type('application/javascript').send(`
+        self.addEventListener('install', () => self.skipWaiting());
+        self.addEventListener('activate', (event) => {
+          event.waitUntil(
+            caches.keys()
+              .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+              .then(() => self.registration.unregister())
+              .then(() => self.clients.matchAll({ type: 'window' }))
+              .then((clients) => clients.forEach((client) => client.navigate(client.url)))
+          );
+        });
+      `);
+    });
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -2968,8 +3260,17 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('sw.js') || filePath.endsWith('registerSW.js') || filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          }
+        },
+      })
+    );
     app.get('*', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

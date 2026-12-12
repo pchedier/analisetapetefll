@@ -59,7 +59,6 @@ import {
   clearVideoAnalysisCheckpoint,
   formatClientGeminiError,
   getVideoAnalysisCheckpoint,
-  hasBackendServer,
   probeBrowserVideoDuration,
 } from '../services/clientAiEngine';
 
@@ -114,6 +113,7 @@ interface AnalysisResultData {
   completedPartsCount?: number;
   pendingPartsCount?: number;
   resumedPartsCount?: number;
+  resolvedVideoDurationSec?: number;
   gabaritoWarning?: string;
 }
 
@@ -384,7 +384,7 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
     if (list.length === 0) return;
 
     const firstVid = list.find(
-      (f) => f.type.startsWith('video/') || /\.(mp4|mov|webm|m4v|avi|mkv)$/i.test(f.name)
+      (f) => f.type.startsWith('video/') || /\.(mp4|mov|webm|m4v|avi|mkv|3gp|mts|m2ts|ts|flv|wmv)$/i.test(f.name)
     );
     if (firstVid) {
       void loadSingleVideo(firstVid);
@@ -567,6 +567,10 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
       const detected = resData.missionsDetected || [];
       setAnalysisPercent(100);
       setAnalysisStep('Pontuação calculada!');
+      if (resData.resolvedVideoDurationSec && resData.resolvedVideoDurationSec > 0 && videoDuration <= 0) {
+        setVideoDuration(resData.resolvedVideoDurationSec);
+        setTrimEndSec(resData.resolvedVideoDurationSec);
+      }
       setResult(resData);
       setOriginalAiMissions(detected.map((m) => ({ ...m })));
       setEditableMissions(detected.map((m) => ({ ...m })));
@@ -586,16 +590,6 @@ export const RoundCaptureView: React.FC<RoundCaptureViewProps> = ({
       }, 100);
     } catch (err: any) {
       if (err?.message === 'ABORTED' || err?.name === 'AbortError') return;
-
-      // Fallback to server FFmpeg pipeline ONLY if browser could not decode video codec and server is online
-      const rawTxt = String(err?.message || '').toLowerCase();
-      if (
-        isVideo &&
-        (rawTxt.includes('decodificar') || rawTxt.includes('abrir este vídeo')) &&
-        (await hasBackendServer())
-      ) {
-        onShowToast('Este vídeo usa codec incompatível no navegador — tente converter para MP4 H.264.', 'error');
-      }
 
       const formatted = formatClientGeminiError(err);
       setLastErrorMsg(formatted);
