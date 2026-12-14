@@ -63,14 +63,23 @@ test('computeVideoSegments covers full >1-minute videos cleanly in lean chunks a
   assert.equal(fullRound150[0].startSec, 0);
   assert.equal(fullRound150[8].endSec, 150);
 
-  // 4-minute long practice video (240s) caps at 10 segments covering full 0..240s
+  // 4-minute long practice video (240s) splits cleanly into <=20s parts (14 parts)
   const fourMinVideo = computeVideoSegments({
     totalDurationSec: 240,
     captureMode: 'execution',
   });
-  assert.equal(fourMinVideo.length, 10);
+  assert.equal(fourMinVideo.length, 14);
   assert.equal(fourMinVideo[0].startSec, 0);
-  assert.equal(fourMinVideo[9].endSec, 240);
+  assert.equal(fourMinVideo[13].endSec, 240);
+
+  // 10-minute long video (600s) caps at 24 parts covering full 0..600s without exceeding chunk limits
+  const tenMinVideo = computeVideoSegments({
+    totalDurationSec: 600,
+    captureMode: 'full_round',
+  });
+  assert.equal(tenMinVideo.length, 24);
+  assert.equal(tenMinVideo[0].startSec, 0);
+  assert.equal(tenMinVideo[23].endSec, 600);
 
   // Instant trim window narrows segments cleanly without re-encoding
   const trimmedRun = computeVideoSegments({
@@ -84,16 +93,16 @@ test('computeVideoSegments covers full >1-minute videos cleanly in lean chunks a
   assert.equal(trimmedRun[0].endSec, 60);
 });
 
-test('buildFailoverRouteQueue keeps sticky working route first and pushes cooled-down routes behind backups', () => {
+test('buildFailoverRouteQueue keeps sticky working route first, skips disabled slots, and pushes cooled-down routes behind backups', () => {
   const slots: AiKeySlot[] = [
-    { id: 1, label: 'Chave Principal', apiKey: 'AIzaPrimary', provider: 'gemini', autoDetected: true },
-    { id: 2, label: 'Chave Reserva 1', apiKey: 'AIzaBackupGem', provider: 'gemini', autoDetected: true },
-    { id: 3, label: 'Chave Reserva 2', apiKey: 'sk-or-backup', provider: 'openrouter', autoDetected: true },
+    { id: 1, label: 'Chave Principal', apiKey: 'AIzaPrimary', provider: 'gemini', autoDetected: true, enabled: true },
+    { id: 2, label: 'Chave Reserva 1', apiKey: 'AIzaBackupGem', provider: 'gemini', autoDetected: true, enabled: true },
+    { id: 3, label: 'Chave Reserva 2', apiKey: 'sk-or-backup', provider: 'openrouter', autoDetected: true, enabled: false },
   ];
 
   const modelsBySlotId = {
     1: ['gemini-2.5-flash', 'gemini-3.1-flash-lite-preview'],
-    2: ['gemini-2.5-flash-lite', 'gemma-3-27b-it'],
+    2: ['gemini-2.5-flash-lite', 'gemma-4-31b-it'],
     3: ['google/gemma-3-27b-it:free'],
   };
 
@@ -106,12 +115,13 @@ test('buildFailoverRouteQueue keeps sticky working route first and pushes cooled
     isCooledDown: (k) => cooled.has(k),
   });
 
+  // Disabled Slot 3 is completely omitted
+  assert.equal(queue.some((q) => q.slotId === 3), false);
   assert.equal(queue[0].routeKey, 'slot2:gemini:gemini-2.5-flash-lite');
-  assert.equal(queue[1].routeKey, 'slot2:gemini:gemma-3-27b-it');
-  assert.equal(queue[2].routeKey, 'slot3:openrouter:google/gemma-3-27b-it:free');
+  assert.equal(queue[1].routeKey, 'slot2:gemini:gemma-4-31b-it');
   // Cooled down Slot 1 models go to the tail as last-resort retries
+  assert.equal(queue[2].slotId, 1);
   assert.equal(queue[3].slotId, 1);
-  assert.equal(queue[4].slotId, 1);
 });
 
 test('mergeSegmentAnalyses preserves missions & tracks modelsUsedHistory when swapping providers mid-round', () => {

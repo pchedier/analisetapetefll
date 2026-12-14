@@ -1,7 +1,6 @@
 import type { AiTrainingExample, FolderMissionReference, MatDockConfig, ReferencePhotoItem, RulebookKnowledge } from '../types/fll';
 import { BIOGLOW_OFFICIAL_MISSIONS } from '../data/bioglowMissions';
 import {
-  applyRulebookConsistencyChecks,
   buildRulebookRefereePromptSection,
   DEFAULT_BIOGLOW_RULEBOOK,
   DEFAULT_MAT_DOCK_CONFIG,
@@ -27,6 +26,7 @@ import {
   SanitizedMissionDetection,
   SanitizedSegmentAnalysis,
 } from '../utils/aiFailoverPlan';
+import { computeReportTotals, evaluateMissionStageB } from '../utils/bioglowScoringEngine';
 import { getActiveVaultSlots } from './aiKeyVault';
 
 export const SERVER_GEMINI_KEY_TOKEN = '__SERVER__';
@@ -187,12 +187,11 @@ export async function hasBackendServer(forceRefresh = false): Promise<boolean> {
 }
 
 const DEFAULT_GEMINI_FALLBACK = [
-  'gemini-4-hydrogen',
   'gemini-3.5-flash',
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
-  'gemini-3.8-flash',
   'gemma-4-31b-it',
+  'gemini-3.8-flash',
 ];
 
 function extractErrorText(err: unknown): string {
@@ -312,6 +311,50 @@ const geminiModelCache = new Map<string, { ts: number; models: string[] }>();
 const groqModelCache = new Map<string, { ts: number; models: string[] }>();
 let openRouterModelCache: { ts: number; models: string[] } | null = null;
 
+function rankBrowserGeminiModels(rawModels: any[]): string[] {
+  const excluded = ['embedding', 'tts', 'transcribe', 'live', 'image', 'banana', 'lyria', 'veo', 'omni', 'decision', 'deep-research', 'robotics', 'computer-use', 'gemini-1.', 'gemini-2.0', 'thinking', '-pro', 'carbon', 'neon', 'argon'];
+  const preferred = ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.1-flash-lite-preview', 'gemma-4-31b-it', 'gemini-3.8-flash', 'gemini-4-hydrogen'];
+  const valid: string[] = [];
+  for (const m of rawModels || []) {
+    const methods: string[] = Array.isArray(m?.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
+    if (!methods.includes('generateContent')) continue;
+    const clean = String(m?.name || '').replace(/^models\//, '').trim();
+    if (!clean) continue;
+    const lower = clean.toLowerCase();
+    if (!lower.startsWith('gemini-') && !lower.startsWith('gemma-4-')) continue;
+    if (excluded.some((kw) => lower.includes(kw))) continue;
+    valid.push(clean);
+  }
+  const uniq = Array.from(new Set(valid));
+  uniq.sort((a, b) => {
+    const ia = preferred.indexOf(a);
+    const ib = preferred.indexOf(b);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return b.localeCompare(a);
+  });
+  return uniq.length > 0 ? uniq.slice(0, 8) : [...DEFAULT_GEMINI_FALLBACK];
+}
+
+async function discoverGeminiModelsDirect(userApiKey: string): Promise<string[]> {
+  try {
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 6500);
+    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=100', {
+      method: 'GET',
+      headers: { 'x-goog-api-key': userApiKey },
+      signal: ctrl.signal,
+    });
+    window.clearTimeout(timer);
+    if (!res.ok) return [...DEFAULT_GEMINI_FALLBACK];
+    const data = await res.json().catch(() => ({}));
+    return rankBrowserGeminiModels(data?.models || []);
+  } catch {
+    return [...DEFAULT_GEMINI_FALLBACK];
+  }
+}
+
 async function discoverGeminiModelsForKey(apiKey: string): Promise<string[]> {
   const trimmed = apiKey.trim();
   const useServerKey = !trimmed || trimmed === SERVER_GEMINI_KEY_TOKEN;
@@ -319,6 +362,13 @@ async function discoverGeminiModelsForKey(apiKey: string): Promise<string[]> {
   const cacheHit = geminiModelCache.get(cacheKey);
   if (cacheHit && Date.now() - cacheHit.ts < 5 * 60 * 1000) {
     return cacheHit.models;
+  }
+
+  const health = await getServerHealthStatus();
+  if (!health.hasServer && !useServerKey) {
+    const directModels = await discoverGeminiModelsDirect(trimmed);
+    geminiModelCache.set(cacheKey, { ts: Date.now(), models: directModels });
+    return directModels;
   }
 
   try {
@@ -335,6 +385,13 @@ async function discoverGeminiModelsForKey(apiKey: string): Promise<string[]> {
     });
     window.clearTimeout(timer);
 
+    const ctype = (res.headers.get('content-type') || '').toLowerCase();
+    if ((!res.ok || !ctype.includes('application/json')) && !useServerKey && (res.status === 404 || res.status === 405 || !ctype.includes('application/json'))) {
+      const directModels = await discoverGeminiModelsDirect(trimmed);
+      geminiModelCache.set(cacheKey, { ts: Date.now(), models: directModels });
+      return directModels;
+    }
+
     if (!res.ok) return [...DEFAULT_GEMINI_FALLBACK];
     const data = await res.json().catch(() => ({}));
     const result: string[] = Array.isArray(data?.models) && data.models.length > 0
@@ -343,6 +400,9 @@ async function discoverGeminiModelsForKey(apiKey: string): Promise<string[]> {
     geminiModelCache.set(cacheKey, { ts: Date.now(), models: result });
     return result;
   } catch {
+    if (!useServerKey) {
+      return discoverGeminiModelsDirect(trimmed);
+    }
     return [...DEFAULT_GEMINI_FALLBACK];
   }
 }
@@ -457,6 +517,35 @@ async function discoverOpenRouterVisionModels(): Promise<string[]> {
   }
 }
 
+async function validateGeminiKeyDirect(
+  apiKey: string
+): Promise<{ valid: boolean; message: string; quotaWarning?: boolean }> {
+  try {
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 7000);
+    const checkRes = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=100', {
+      method: 'GET',
+      headers: { 'x-goog-api-key': apiKey },
+      signal: ctrl.signal,
+    });
+    window.clearTimeout(timer);
+    if (checkRes.ok) {
+      return { valid: true, message: 'Chave Google Gemini conectada (modo direto)!' };
+    }
+    const errData: any = await checkRes.json().catch(() => ({}));
+    const errMsg = String(errData?.error?.message || '');
+    if (checkRes.status === 429 || errMsg.includes('RESOURCE_EXHAUSTED')) {
+      return { valid: true, quotaWarning: true, message: 'Chave válida! Cota temporariamente ocupada.' };
+    }
+    if (checkRes.status === 503) {
+      return { valid: true, quotaWarning: true, message: 'Chave Gemini reconhecida (pico 503 no Google).' };
+    }
+    return { valid: false, message: errMsg || 'Chave Gemini inválida ou sem permissão.' };
+  } catch {
+    return { valid: false, message: 'Falha de conexão ao validar chave Gemini.' };
+  }
+}
+
 async function validateGeminiKeyViaServer(
   rawKey: string
 ): Promise<{ valid: boolean; message: string; quotaWarning?: boolean }> {
@@ -465,6 +554,15 @@ async function validateGeminiKeyViaServer(
   if (!useServerKey && (apiKey.length < 16 || /\s/.test(apiKey))) {
     return { valid: false, message: 'Chave Gemini inválida ou incompleta.' };
   }
+
+  const health = await getServerHealthStatus();
+  if (!health.hasServer) {
+    if (useServerKey) {
+      return { valid: false, message: 'Servidor offline e nenhuma chave Gemini pessoal informada.' };
+    }
+    return validateGeminiKeyDirect(apiKey);
+  }
+
   try {
     const ctrl = new AbortController();
     const timer = window.setTimeout(() => ctrl.abort(), 7500);
@@ -479,6 +577,9 @@ async function validateGeminiKeyViaServer(
     });
     window.clearTimeout(timer);
     const ctype = (r.headers.get('content-type') || '').toLowerCase();
+    if ((!ctype.includes('application/json') || r.status === 404 || r.status === 405) && !useServerKey) {
+      return validateGeminiKeyDirect(apiKey);
+    }
     if (!ctype.includes('application/json')) {
       return { valid: false, message: 'Servidor indisponível para validar a chave Gemini.' };
     }
@@ -489,6 +590,7 @@ async function validateGeminiKeyViaServer(
       quotaWarning: Boolean(json?.quotaWarning),
     };
   } catch {
+    if (!useServerKey) return validateGeminiKeyDirect(apiKey);
     return { valid: false, message: 'Falha de conexão com o servidor ao validar chave Gemini.' };
   }
 }
@@ -1272,7 +1374,7 @@ async function prepareVideoOnServer(params: {
   const ctrl = new AbortController();
   const relay = () => ctrl.abort();
   signal?.addEventListener('abort', relay, { once: true });
-  const timeoutId = window.setTimeout(() => ctrl.abort(), 165000);
+  const timeoutId = window.setTimeout(() => ctrl.abort(), 240000);
 
   try {
     if (file.size <= DIRECT_LIMIT_BYTES) {
@@ -1431,13 +1533,15 @@ async function stitchLabeledImagesIntoGrid(
 
 function sanitizeSegmentOutput(
   rawParsed: any,
-  allowedMissions: Array<{ code: string; maxScore: number; validScores?: number[] }>,
+  allowedMissions: Array<{ code: string; maxScore: number; validScores?: number[]; name?: string }>,
   hasGabarito: boolean,
   trainingRulesApplied: number,
   informedCodes: string[],
   dockConfig: MatDockConfig = DEFAULT_MAT_DOCK_CONFIG,
   captureMode: 'full_round' | 'execution' = 'full_round',
-  usedVideoClip = false
+  usedVideoClip = false,
+  gabaritoIndexLabelsByCode: Record<string, string[]> = {},
+  rulebookSourceLabel = 'Livro Oficial BIOGLOW'
 ): SanitizedSegmentAnalysis {
   const missionMap = new Map(allowedMissions.map((m) => [m.code.toUpperCase(), m]));
   const rawList = extractRawMissionsArray(rawParsed);
@@ -1449,70 +1553,81 @@ function sanitizeSegmentOutput(
 
     const rawStatus = String(item?.status || '').toLowerCase();
     const rawScore = parseScoreNumber(item?.estimatedScore);
-    if (rawStatus === 'not_attempted' && rawScore <= 0 && informedCodes.length === 0) continue;
-
-    const meta = missionMap.get(code)!;
-    let clampedScore = Math.max(0, Math.min(meta.maxScore || 40, Math.round(rawScore)));
-    if (Array.isArray(meta.validScores) && meta.validScores.length > 0 && !meta.validScores.includes(clampedScore)) {
-      clampedScore = meta.validScores.reduce((prev, curr) =>
-        Math.abs(curr - clampedScore) < Math.abs(prev - clampedScore) ? curr : prev
-      );
+    const hasConditions = Array.isArray(item?.conditionsMet) && item.conditionsMet.length > 0;
+    const hasUncertainties = Array.isArray(item?.uncertainties) && item.uncertainties.length > 0;
+    if (
+      rawStatus === 'not_attempted' &&
+      rawScore <= 0 &&
+      !hasConditions &&
+      !hasUncertainties &&
+      informedCodes.length === 0
+    ) {
+      continue;
     }
 
-    const evidenceDescription =
-      String(item?.evidenceDescription || '').trim() || 'Estado identificado na análise visual.';
-    const checked = applyRulebookConsistencyChecks(
+    // STAGE B — Independent Deterministic Scoring Engine calculation + conflict audit
+    const scored = evaluateMissionStageB(
       {
         missionCode: code,
-        estimatedScore: clampedScore,
-        evidenceDescription,
+        status: rawStatus,
+        visualState: item?.visualState,
+        estimatedScore: rawScore,
+        confidence: normalizeConfidencePercent(item?.confidence, hasGabarito ? 78 : 60),
+        evidenceDescription: String(item?.evidenceDescription || '').trim(),
+        conditionsMet: Array.isArray(item?.conditionsMet) ? item.conditionsMet : undefined,
+        conditionsNotMet: Array.isArray(item?.conditionsNotMet) ? item.conditionsNotMet : undefined,
+        uncertainties: Array.isArray(item?.uncertainties) ? item.uncertainties : undefined,
+        referenceUsed: item?.referenceUsed ? String(item.referenceUsed) : undefined,
+        improvementSuggestion: item?.improvementSuggestion ? String(item.improvementSuggestion) : undefined,
+        timestampEstimate: item?.timestampEstimate ? String(item.timestampEstimate) : undefined,
         needsVerification: Boolean(item?.needsVerification),
         verificationQuestion: item?.verificationQuestion ? String(item.verificationQuestion) : undefined,
         ruleReference: item?.ruleReference ? String(item.ruleReference) : undefined,
       },
-      dockConfig,
-      captureMode
+      {
+        allowedMissions,
+        dockConfig,
+        captureMode,
+        hasGabarito,
+        gabaritoIndexLabelsByCode,
+        rulebookSourceLabel,
+      }
     );
 
-    clampedScore = Math.max(0, Math.min(meta.maxScore || 40, checked.estimatedScore));
-    if (Array.isArray(meta.validScores) && meta.validScores.length > 0 && !meta.validScores.includes(clampedScore)) {
-      clampedScore = meta.validScores.reduce((prev, curr) =>
-        Math.abs(curr - clampedScore) < Math.abs(prev - clampedScore) ? curr : prev
-      );
-    }
-
-    const confidence = normalizeConfidencePercent(item?.confidence, hasGabarito ? 78 : 60);
-
-    let status: 'completed' | 'partial' | 'failed' | 'not_attempted' = 'failed';
-    if (clampedScore <= 0) {
-      status = rawStatus === 'not_attempted' ? 'not_attempted' : 'failed';
-    } else if (meta.maxScore > 0 && clampedScore >= meta.maxScore) {
-      status = 'completed';
-    } else {
-      status = 'partial';
-    }
-
     const candidate: SanitizedMissionDetection = {
-      missionCode: code,
-      status,
-      estimatedScore: clampedScore,
-      timestampEstimate: item?.timestampEstimate ? String(item.timestampEstimate) : undefined,
-      evidenceDescription,
-      confidence,
-      needsVerification: checked.needsVerification,
-      verificationQuestion: checked.verificationQuestion,
-      ruleReference: checked.ruleReference,
+      missionCode: scored.missionCode,
+      status: scored.status,
+      estimatedScore: scored.estimatedScore,
+      maxScore: scored.maxScore,
+      timestampEstimate: scored.timestampEstimate,
+      evidenceDescription: scored.evidenceDescription,
+      conditionsMet: scored.conditionsMet,
+      conditionsNotMet: scored.conditionsNotMet,
+      uncertainties: scored.uncertainties,
+      criteriaApplied: scored.criteriaApplied,
+      scoreJustification: scored.scoreJustification,
+      referenceUsed: scored.referenceUsed,
+      improvementSuggestion: scored.improvementSuggestion,
+      scoreConflictResolved: scored.scoreConflictResolved,
+      confidence: scored.confidence,
+      needsVerification: scored.needsVerification,
+      verificationQuestion: scored.verificationQuestion,
+      ruleReference: scored.ruleReference,
     };
 
     const prev = deduped.get(code);
-    if (!prev || candidate.confidence > prev.confidence) {
+    if (
+      !prev ||
+      candidate.estimatedScore > prev.estimatedScore ||
+      (candidate.estimatedScore === prev.estimatedScore && candidate.confidence > prev.confidence)
+    ) {
       deduped.set(code, candidate);
     }
   }
 
   const sanitizedMissions = Array.from(deduped.values()).sort((a, b) => a.missionCode.localeCompare(b.missionCode));
   const computedTotalScore = sanitizedMissions.reduce((sum, m) => sum + (Number(m.estimatedScore) || 0), 0);
-  const totalTimeSeconds = Math.max(0, Math.min(300, Math.round(parseScoreNumber(rawParsed?.totalTimeSeconds))));
+  const totalTimeSeconds = Math.max(0, Math.min(600, Math.round(parseScoreNumber(rawParsed?.totalTimeSeconds))));
 
   const robotActionsObserved = Array.isArray(rawParsed?.robotActionsObserved)
     ? rawParsed.robotActionsObserved.map((s: any) => String(s || '').trim()).filter(Boolean).slice(0, 12)
@@ -1683,7 +1798,10 @@ export function clearVideoAnalysisCheckpoint(file: File | null | undefined): voi
   }
 }
 
+export type AnalysisPipelineStage = 'upload' | 'video_prep' | 'visual_ai' | 'scoring';
+
 export interface AnalysisTelemetry {
+  stage?: AnalysisPipelineStage;
   activeSlotId?: 1 | 2 | 3;
   activeProvider?: AiSlotProvider;
   activeModel?: string;
@@ -1727,24 +1845,32 @@ export async function analyzeMediaClientSide(params: {
   const normalizedMode = normalizeCaptureMode(captureMode);
   const effectiveRulebook = params.rulebook || DEFAULT_BIOGLOW_RULEBOOK;
   const effectiveDockConfig = params.dockConfig || DEFAULT_MAT_DOCK_CONFIG;
+  const rulebookSourceLabel =
+    effectiveRulebook.source === 'built_in_plus_pdf' && effectiveRulebook.pdfFileName
+      ? `PDF Oficial "${effectiveRulebook.pdfFileName}"`
+      : 'Livro Oficial BIOGLOW';
 
+  onProgress(6, 'Verificando servidor e chaves ativas...', { stage: 'upload' });
   const health = await getServerHealthStatus();
-  const userSlots = (params.slotsOverride || getActiveVaultSlots()).filter((s) => Boolean(s.apiKey.trim()));
+  const userSlots = (params.slotsOverride || getActiveVaultSlots()).filter(
+    (s) => s.enabled !== false && Boolean(s.apiKey.trim())
+  );
   const builtInServerSlot: AiKeySlot = {
     id: 1,
     label: 'Servidor Gemini',
     apiKey: SERVER_GEMINI_KEY_TOKEN,
     provider: 'gemini',
     autoDetected: true,
+    enabled: true,
     preferredModel: 'auto',
   };
 
   let activeSlots: AiKeySlot[] = userSlots;
   if (activeSlots.length === 0) {
-    if (health.geminiConfigured) {
+    if (health.hasServer && health.geminiConfigured) {
       activeSlots = [builtInServerSlot];
     } else {
-      throw new Error('Adicione pelo menos 1 chave de IA na aba "Chaves de IA" antes de analisar.');
+      throw new Error('Adicione ou ative pelo menos 1 chave de IA na aba "Chaves de IA" antes de analisar.');
     }
   }
 
@@ -1755,46 +1881,89 @@ export async function analyzeMediaClientSide(params: {
       : BIOGLOW_OFFICIAL_MISSIONS;
   const allowedCodesList = activeMissions.map((m) => m.code.toUpperCase());
 
-  // Gabarito visual references: keep concise text list + attach max 2 focused photos only when relevant
-  const refImagesByMission: Array<{ missionCode: string; tierLabel: string; points: number; base64: string }> = [];
-  const extraRefImages: Array<{ missionCode: string; tierLabel: string; points: number; base64: string }> = [];
+  // Gabarito Visual Folder Integration: index ALL tiers across all available missions (completa, parcial, 0pts)
+  const gabaritoIndexLabelsByCode: Record<string, string[]> = {};
+  const positiveRefs: Array<{ missionCode: string; tierLabel: string; points: number; base64: string; state: string }> = [];
+  const contrastRefs: Array<{ missionCode: string; tierLabel: string; points: number; base64: string; state: string }> = [];
+
   for (const code of Object.keys(references).sort()) {
     if (!allowedCodesList.includes(code)) continue;
     const item = references[code];
     if (!item?.pointTiers) continue;
+    const labelsForCode: string[] = [];
     const tiersSorted = Object.values(item.pointTiers).sort((a, b) => (Number(b.points) || 0) - (Number(a.points) || 0));
-    let addedPrimary = false;
+
     for (const tier of tiersSorted) {
+      const parsedState = parseFolderRelativePath(`Drive/${code}/${tier.label}/foto.jpg`);
+      const stateLabel = parsedState.isValid ? parsedState.state : Number(tier.points) === 0 ? 'incompleta' : 'completa';
+      labelsForCode.push(`${tier.label} (${tier.points} pts · ${stateLabel})`);
       const sample = tier.files.find((f) => Boolean(f.base64));
       if (!sample?.base64) continue;
       const entry = {
         missionCode: code,
         tierLabel: tier.label,
-        points: tier.points,
+        points: Number(tier.points) || 0,
         base64: sample.base64,
+        state: stateLabel,
       };
-      if (!addedPrimary && (Number(tier.points) || 0) > 0) {
-        refImagesByMission.push(entry);
-        addedPrimary = true;
-      } else {
-        extraRefImages.push(entry);
-      }
+      if (Number(tier.points) > 0) positiveRefs.push(entry);
+      else contrastRefs.push(entry);
+    }
+
+    if (labelsForCode.length > 0) {
+      gabaritoIndexLabelsByCode[code] = labelsForCode;
     }
   }
 
-  const allRefCandidates = [...refImagesByMission, ...extraRefImages];
-  const hasGabarito = allRefCandidates.length > 0;
-  // In Execution mode without mission filter, skip unrelated close-up photos so VLMs stay focused on actual robot video
+  // Pair contrasting states (e.g. Completa + 0pts/Parcial) when focused, or diverse missions across mat
+  const priorityCodes = ['M01', 'M04', 'M06', 'M08', 'M12', 'M13'];
+  const sortRefEntries = (a: { missionCode: string }, b: { missionCode: string }) => {
+    const ia = priorityCodes.indexOf(a.missionCode);
+    const ib = priorityCodes.indexOf(b.missionCode);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return a.missionCode.localeCompare(b.missionCode);
+  };
+  positiveRefs.sort(sortRefEntries);
+  contrastRefs.sort(sortRefEntries);
+
+  const selectedRefImages: typeof positiveRefs = [];
+  if (cleanedInformed.length > 0) {
+    // Attach contrasting complete + incomplete photos per selected mission (up to 4 total)
+    for (const p of positiveRefs) {
+      if (selectedRefImages.length >= 4) break;
+      selectedRefImages.push(p);
+      const pairZero = contrastRefs.find((z) => z.missionCode === p.missionCode);
+      if (pairZero && selectedRefImages.length < 4) selectedRefImages.push(pairZero);
+    }
+  } else {
+    // Up to 3 diverse completed references + 1 incomplete contrast reference
+    const seenMission = new Set<string>();
+    for (const p of positiveRefs) {
+      if (selectedRefImages.length >= 3) break;
+      if (seenMission.has(p.missionCode)) continue;
+      seenMission.add(p.missionCode);
+      selectedRefImages.push(p);
+    }
+    if (contrastRefs.length > 0 && selectedRefImages.length < 4) {
+      const matchingZero = contrastRefs.find((c) => seenMission.has(c.missionCode)) || contrastRefs[0];
+      selectedRefImages.push(matchingZero);
+    }
+  }
+
+  const allRefCandidates = [...positiveRefs, ...contrastRefs];
+  const hasGabarito = Object.keys(gabaritoIndexLabelsByCode).length > 0;
   const shouldAttachRefPhotos = !isVideo || normalizedMode === 'full_round' || cleanedInformed.length > 0;
-  const crispRefImages = shouldAttachRefPhotos ? allRefCandidates.slice(0, 2) : [];
+  const crispRefImages = shouldAttachRefPhotos ? selectedRefImages.slice(0, 4) : [];
   const referenceParts: any[] = [];
   if (hasGabarito) {
-    const refLabelsText = allRefCandidates
-      .slice(0, 18)
-      .map((r) => `[GABARITO] ${r.missionCode} | Pasta: "${r.tierLabel}" | Pontos: ${r.points}`)
+    const indexLines = Object.entries(gabaritoIndexLabelsByCode)
+      .slice(0, 15)
+      .map(([code, tiers]) => `- ${code}: ${tiers.join(' | ')}`)
       .join('\n');
     referenceParts.push({
-      text: `FOTOS DE GABARITO DA EQUIPE (${allRefCandidates.length} referências cadastradas):\n${refLabelsText}`,
+      text: `ÍNDICE COMPLETO DOS GABARITOS DA EQUIPE (${Object.keys(gabaritoIndexLabelsByCode).length} missões indexadas):\n${indexLines}`,
     });
 
     for (const r of crispRefImages) {
@@ -1803,7 +1972,7 @@ export async function analyzeMediaClientSide(params: {
         data = data.split(';base64,')[1] || data;
       }
       referenceParts.push({
-        text: `[REFERÊNCIA GABARITO] ${r.missionCode} (${r.tierLabel} = ${r.points} pts):`,
+        text: `[REFERÊNCIA GABARITO ${r.state.toUpperCase()}] ${r.missionCode} (${r.tierLabel} = ${r.points} pts):`,
       });
       referenceParts.push({ inlineData: { mimeType: 'image/jpeg', data } });
     }
@@ -1886,10 +2055,15 @@ RESPONDA ESTRITAMENTE COM UM ÚNICO OBJETO JSON VÁLIDO (sem markdown) neste for
   "missionsDetected": [
     {
       "missionCode": "M01",
-      "status": "completed" | "partial" | "failed",
+      "status": "completed" | "partial" | "failed" | "inconclusive",
       "estimatedScore": number,
       "timestampEstimate": "00:12",
       "evidenceDescription": "evidência objetiva vista",
+      "conditionsMet": ["condição cumprida 1"],
+      "conditionsNotMet": ["condição não cumprida se houver"],
+      "uncertainties": ["dúvida visual ou oclusão se houver"],
+      "referenceUsed": "referência do gabarito ou regra comparada",
+      "improvementSuggestion": "dica prática para o robô nesta missão",
       "confidence": number (0 a 100),
       "needsVerification": boolean,
       "verificationQuestion": "pergunta curta se needsVerification=true",
@@ -1975,6 +2149,60 @@ ${compactGuide}
     ];
   };
 
+  const callGeminiDirectBrowser = async (
+    model: string,
+    apiKey: string,
+    parts: any[],
+    promptStr: string,
+    abortSig: AbortSignal
+  ): Promise<any> => {
+    const cleanKey = apiKey.trim();
+    if (!cleanKey || cleanKey === SERVER_GEMINI_KEY_TOKEN) {
+      throw new Error('Este ambiente estático (sem servidor ativo) exige uma chave de IA configurada em "Chaves de IA".');
+    }
+    const isGemma = model.startsWith('gemma-');
+    const apiParts = parts.map((p) => {
+      if (p?.text) return { text: String(p.text).slice(0, 35000) };
+      if (p?.inlineData?.data) {
+        return { inlineData: { mimeType: p.inlineData.mimeType || 'image/jpeg', data: p.inlineData.data } };
+      }
+      return null;
+    }).filter(Boolean);
+    apiParts.push({
+      text: isGemma
+        ? `Árbitro FLL BIOGLOW. Códigos permitidos: [${allowedCodesList.join(', ')}].\n${promptStr}\n${JSON_SCHEMA_HINT}`
+        : `${promptStr}\n${JSON_SCHEMA_HINT}`,
+    });
+
+    const body: any = {
+      contents: [{ role: 'user', parts: apiParts }],
+      generationConfig: isGemma
+        ? { temperature: 0.1 }
+        : { temperature: 0.1, responseMimeType: 'application/json' },
+    };
+
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': cleanKey,
+        },
+        signal: abortSig,
+        body: JSON.stringify(body),
+      }
+    );
+    const data: any = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const errObj: any = new Error(data?.error?.message || `HTTP ${res.status}`);
+      errObj.status = data?.error?.code || res.status;
+      throw errObj;
+    }
+    const rawText = String(data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+    return extractJsonObjectFromText(rawText);
+  };
+
   const executeGeminiCandidate = async (
     candidate: RouteCandidate,
     mediaParts: any[],
@@ -1989,6 +2217,7 @@ ${compactGuide}
     const compactRefs = skipReferences || useSlimNow ? [] : referenceParts;
     const compactTrain = skipReferences || useSlimNow ? [] : trainingParts;
     const activePrompt = useSlimNow && slimPromptText ? slimPromptText : promptText;
+    const usesServerKeyOnly = !candidate.apiKey || candidate.apiKey === SERVER_GEMINI_KEY_TOKEN;
 
     const ctrl = new AbortController();
     const abortRelay = () => ctrl.abort();
@@ -1996,6 +2225,22 @@ ${compactGuide}
     const timer = window.setTimeout(() => ctrl.abort(), 75000);
 
     try {
+      // If running on static host without active Express server, bypass ./api/* POST completely (eliminates HTTP 405!)
+      if (!health.hasServer) {
+        const directMedia = useSlimNow ? await packMediaPartsUltraSlim(mediaParts) : mediaParts;
+        const directParts = [
+          { text: 'MÍDIA REAL DO ROUND (analise quadros cronológicos do início ao fim):' },
+          ...directMedia,
+          ...([...compactRefs, ...compactTrain].length > 0
+            ? [{ text: 'REFERÊNCIAS GABARITO:' }, ...compactRefs, ...compactTrain]
+            : []),
+        ];
+        const parsed = await callGeminiDirectBrowser(candidate.model, candidate.apiKey, directParts, activePrompt, ctrl.signal);
+        window.clearTimeout(timer);
+        signal?.removeEventListener('abort', abortRelay);
+        return parsed;
+      }
+
       // VIDEO-NATIVE GEMINI PATH: sends REAL H.264 MP4 clip + Start/End HD frames (never blurry tile collages!)
       if (preparedVideo && preparedVideo.sessionId && !useSlimNow && !isGemma) {
         const res = await fetch('./api/ai/gemini/analyze-prepared-segment', {
@@ -2006,14 +2251,23 @@ ${compactGuide}
             sessionId: preparedVideo.sessionId,
             segmentIndex: preparedVideo.segmentIndex,
             model: candidate.model,
-            useServerKey: !candidate.apiKey || candidate.apiKey === SERVER_GEMINI_KEY_TOKEN,
-            apiKey: !candidate.apiKey || candidate.apiKey === SERVER_GEMINI_KEY_TOKEN ? undefined : candidate.apiKey,
+            useServerKey: usesServerKeyOnly,
+            apiKey: usesServerKeyOnly ? undefined : candidate.apiKey,
             allowedCodesList,
             captureMode: normalizedMode,
             promptText: activePrompt,
             extraParts: [...compactRefs, ...compactTrain],
           }),
         });
+        const ctype = (res.headers.get('content-type') || '').toLowerCase();
+        if ((res.status === 405 || res.status === 404 || !ctype.includes('application/json')) && !usesServerKeyOnly) {
+          // Graceful static fallback if route returned 405/HTML: use keyframes + direct Gemini REST
+          const directParts = [{ text: 'MÍDIA REAL DO ROUND:' }, ...mediaParts, ...compactRefs, ...compactTrain];
+          const parsed = await callGeminiDirectBrowser(candidate.model, candidate.apiKey, directParts, activePrompt, ctrl.signal);
+          window.clearTimeout(timer);
+          signal?.removeEventListener('abort', abortRelay);
+          return parsed;
+        }
         window.clearTimeout(timer);
         signal?.removeEventListener('abort', abortRelay);
         const data = await res.json().catch(() => ({}));
@@ -2041,37 +2295,34 @@ ${compactGuide}
         ];
         return JSON.stringify({
           model: candidate.model,
-          useServerKey: !candidate.apiKey || candidate.apiKey === SERVER_GEMINI_KEY_TOKEN,
-          apiKey: !candidate.apiKey || candidate.apiKey === SERVER_GEMINI_KEY_TOKEN ? undefined : candidate.apiKey,
+          useServerKey: usesServerKeyOnly,
+          apiKey: usesServerKeyOnly ? undefined : candidate.apiKey,
           allowedCodesList,
           captureMode: normalizedMode,
           parts: multimodalParts,
         });
       };
 
-      let bodyJson = buildBodyJson(
-        [
-          { text: 'MÍDIA REAL DO ROUND (analise primeiro cada movimento e mudança no tapete acima):' },
-          ...activeMedia,
-          ...([...compactRefs, ...compactTrain].length > 0
-            ? [
-                {
-                  text: 'REFERÊNCIAS DE APOIO / GABARITO (EXEMPLOS ESTÁTICOS — NÃO CONFUNDIR COM O VÍDEO ACIMA):',
-                },
-                ...compactRefs,
-                ...compactTrain,
-              ]
-            : []),
-        ],
-        activePrompt
-      );
+      let finalMediaPartsForSend = [
+        { text: 'MÍDIA REAL DO ROUND (analise primeiro cada movimento e mudança no tapete acima):' },
+        ...activeMedia,
+        ...([...compactRefs, ...compactTrain].length > 0
+          ? [
+              {
+                text: 'REFERÊNCIAS DE APOIO / GABARITO (EXEMPLOS ESTÁTICOS — NÃO CONFUNDIR COM O VÍDEO ACIMA):',
+              },
+              ...compactRefs,
+              ...compactTrain,
+            ]
+          : []),
+      ];
+
+      let bodyJson = buildBodyJson(finalMediaPartsForSend, activePrompt);
 
       if (!useSlimNow && bodyJson.length > 3_400_000) {
         const slimMedia = await packMediaPartsUltraSlim(mediaParts);
-        bodyJson = buildBodyJson(
-          [{ text: 'MÍDIA DO ROUND (quadros HD):' }, ...slimMedia],
-          slimPromptText || activePrompt
-        );
+        finalMediaPartsForSend = [{ text: 'MÍDIA DO ROUND (quadros HD):' }, ...slimMedia];
+        bodyJson = buildBodyJson(finalMediaPartsForSend, slimPromptText || activePrompt);
       }
 
       const res = await fetch('./api/ai/gemini/generate-part', {
@@ -2080,6 +2331,14 @@ ${compactGuide}
         signal: ctrl.signal,
         body: bodyJson,
       });
+      const ctype = (res.headers.get('content-type') || '').toLowerCase();
+      if ((res.status === 405 || res.status === 404 || !ctype.includes('application/json')) && !usesServerKeyOnly) {
+        const parsed = await callGeminiDirectBrowser(candidate.model, candidate.apiKey, finalMediaPartsForSend, activePrompt, ctrl.signal);
+        window.clearTimeout(timer);
+        signal?.removeEventListener('abort', abortRelay);
+        return parsed;
+      }
+
       window.clearTimeout(timer);
       signal?.removeEventListener('abort', abortRelay);
 
@@ -2214,27 +2473,48 @@ ${compactGuide}
     const timer = window.setTimeout(() => ctrl.abort(), 42000);
 
     try {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${candidate.apiKey}`,
-      };
-      if (candidate.provider === 'openrouter') {
-        headers['HTTP-Referer'] = window.location.origin;
-        headers['X-Title'] = 'FrancoDroid FLL Analytics';
+      const payloadObj = JSON.parse(bodyJson);
+      let res: Response | null = null;
+      if (health.hasServer) {
+        res = await fetch('./api/ai/provider-vision', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: ctrl.signal,
+          body: JSON.stringify({
+            provider: candidate.provider,
+            apiKey: candidate.apiKey,
+            payload: payloadObj,
+          }),
+        });
+        const ctype = (res.headers.get('content-type') || '').toLowerCase();
+        if (res.status === 404 || res.status === 405 || !ctype.includes('application/json')) {
+          res = null;
+        }
       }
 
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers,
-        signal: ctrl.signal,
-        body: bodyJson,
-      });
+      if (!res) {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${candidate.apiKey}`,
+        };
+        if (candidate.provider === 'openrouter') {
+          headers['HTTP-Referer'] = window.location.origin;
+          headers['X-Title'] = 'FrancoDroid FLL Analytics';
+        }
+        res = await fetch(endpoint, {
+          method: 'POST',
+          headers,
+          signal: ctrl.signal,
+          body: bodyJson,
+        });
+      }
+
       window.clearTimeout(timer);
       signal?.removeEventListener('abort', abortRelay);
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data?.error?.message || `HTTP ${res.status}`);
+        throw new Error(data?.error?.message || data?.error || `HTTP ${res.status}`);
       }
       const rawText = String(data?.choices?.[0]?.message?.content || '');
       const parsed = extractJsonObjectFromText(rawText);
@@ -2303,6 +2583,7 @@ ${compactGuide}
     ) => {
       const pText = overridePrompt || promptText;
       const canUsePreparedServerClip =
+        health.hasServer &&
         cand.provider === 'gemini' &&
         Boolean(preparedVideo?.sessionId) &&
         !ultraSlim &&
@@ -2531,6 +2812,7 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
 
   const allowedSanitizeList = activeMissions.map((m) => ({
     code: m.code,
+    name: m.name,
     maxScore: m.maxScore || 30,
     validScores: m.validScores,
   }));
@@ -2542,7 +2824,8 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
       24,
       photoBatch.length > 1
         ? `Otimizando ${photoBatch.length} fotos da mesa...`
-        : 'Otimizando foto da mesa...'
+        : 'Otimizando foto da mesa...',
+      { stage: 'video_prep', currentPart: 1, totalParts: 1, completedParts: 0 }
     );
     const maxDim = photoBatch.length > 2 ? 960 : 1180;
     const photoQuality = photoBatch.length > 2 ? 0.78 : 0.82;
@@ -2570,10 +2853,16 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
       buildPrompt(photoNote),
       45,
       photoBatch.length > 1 ? `Analisando ${photoBatch.length} fotos do tapete` : 'Analisando foto do tapete',
-      { currentPart: 1, totalParts: 1, completedParts: 0 },
+      { stage: 'visual_ai', currentPart: 1, totalParts: 1, completedParts: 0 },
       false,
       buildSlimPrompt(photoNote)
     );
+    onProgress(92, 'Motor BIOGLOW: calculando pontuação oficial e validando critérios...', {
+      stage: 'scoring',
+      currentPart: 1,
+      totalParts: 1,
+      completedParts: 1,
+    });
     const sanitized = sanitizeSegmentOutput(
       parsedData,
       allowedSanitizeList,
@@ -2582,14 +2871,26 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
       cleanedInformed,
       effectiveDockConfig,
       normalizedMode,
-      false
+      false,
+      gabaritoIndexLabelsByCode,
+      rulebookSourceLabel
     );
+    const reportTotals = computeReportTotals(sanitized.missionsDetected as any);
+    const doubtsList = sanitized.missionsDetected
+      .filter((m) => m.needsVerification || m.status === 'inconclusive')
+      .map((m) => `${m.missionCode}: ${m.verificationQuestion || m.uncertainties?.[0] || 'Confirmar condição visual na imagem.'}`);
+    const improvementSuggestions = sanitized.missionsDetected
+      .map((m) => (m.improvementSuggestion ? `${m.missionCode}: ${m.improvementSuggestion}` : ''))
+      .filter(Boolean);
     const modelLabel =
       candidate.apiKey === SERVER_GEMINI_KEY_TOKEN
         ? `Servidor Gemini (${candidate.model})`
         : `Chave ${candidate.slotId} (${candidate.provider}:${candidate.model})`;
     return {
       ...sanitized,
+      reportTotals,
+      doubtsList,
+      improvementSuggestions,
       modelUsed: modelLabel,
       modelsUsedHistory: [modelLabel],
       usedRealVideo: false,
@@ -2700,6 +3001,7 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
         signal,
         onProgress: (pct, msg) =>
           onProgress(pct, msg, {
+            stage: 'video_prep',
             currentPart: 1,
             totalParts: segments.length,
             completedParts: completedMap.size,
@@ -2762,6 +3064,7 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
               ? `Extraindo ${fallbackFrameCount} quadros HD (960px)...`
               : `Preparando quadros HD da Parte ${taskIdx + 1}/${totalTasks}...`,
             {
+              stage: 'video_prep',
               currentPart: taskIdx + 1,
               totalParts: segments.length,
               completedParts: completedMap.size,
@@ -2786,6 +3089,7 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
         signal,
         onProgress: (pct, msg) =>
           onProgress(pct, msg, {
+            stage: 'video_prep',
             currentPart: 1,
             totalParts: segments.length,
             completedParts: completedMap.size,
@@ -2810,9 +3114,10 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
       resumedCount++;
       lastUsedLabel = cached.successfulModel || lastUsedLabel;
       onProgress(
-        32 + Math.round(((i + 1) / segments.length) * 62),
+        32 + Math.round(((i + 1) / segments.length) * 60),
         `Parte ${i + 1}/${segments.length} já salva — retomando sem refazer...`,
         {
+          stage: 'visual_ai',
           currentPart: i + 1,
           totalParts: segments.length,
           completedParts: completedMap.size,
@@ -2828,13 +3133,12 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
     }
 
     const label = `${formatTimeMMSS(seg.startSec)}–${formatTimeMMSS(seg.endSec)}`;
-    const basePct = 32 + Math.round((i / segments.length) * 60);
+    const basePct = 32 + Math.round((i / segments.length) * 58);
     const isLastSeg = i === segments.length - 1;
 
     const pMeta = preparedSegMeta.get(seg.index);
     const frameKey = `${checkpointKey}|kf960|${seg.index}`;
 
-    // Lazy keyframe loader: if MP4 clip is ready on server, only fetch/decode 960px frames if a fallback route (Gemma/Groq/OpenRouter/ultraSlim) runs!
     const loadSegmentFrameParts = async (): Promise<any[]> => {
       let frames = (pMeta?.keyframes && pMeta.keyframes.length > 0 ? pMeta.keyframes : undefined) || memoryFrameCache.get(frameKey);
       if ((!frames || frames.length === 0) && preparedSessionId) {
@@ -2876,19 +3180,27 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
     };
 
     const priorSummaryMap = new Map<string, number>();
+    const priorActions: string[] = [];
     for (const prevSeg of partResults) {
       for (const m of prevSeg.sanitized.missionsDetected) {
         const cur = priorSummaryMap.get(m.missionCode) || 0;
         if (m.estimatedScore >= cur) priorSummaryMap.set(m.missionCode, m.estimatedScore);
       }
+      if (Array.isArray(prevSeg.sanitized.robotActionsObserved)) {
+        priorActions.push(...prevSeg.sanitized.robotActionsObserved.slice(-2));
+      }
     }
-    const alreadyDetectedSummary =
+    const alreadyDetectedSummary = [
       priorSummaryMap.size > 0
-        ? Array.from(priorSummaryMap.entries())
+        ? `Missões anteriores: ${Array.from(priorSummaryMap.entries())
             .sort((a, b) => a[0].localeCompare(b[0]))
             .map(([c, pts]) => `${c} (${pts} pts)`)
-            .join(', ')
-        : '';
+            .join(', ')}`
+        : '',
+      priorActions.length > 0 ? `Últimas ações: ${priorActions.slice(-4).join(' -> ')}` : '',
+    ]
+      .filter(Boolean)
+      .join(' | ');
 
     const segmentDesc =
       normalizedMode === 'full_round'
@@ -2915,6 +3227,7 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
         basePct + 4,
         isSingleSegment ? `Analisando vídeo (${label})` : `Parte ${i + 1}/${segments.length} (${label})`,
         {
+          stage: 'visual_ai',
           currentPart: i + 1,
           totalParts: segments.length,
           completedParts: completedMap.size,
@@ -2922,6 +3235,17 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
         false,
         buildSlimPrompt(segmentDesc, alreadyDetectedSummary),
         preparedVideoRef
+      );
+
+      onProgress(
+        Math.min(96, basePct + Math.round(58 / Math.max(1, segments.length))),
+        `Motor BIOGLOW validando critérios da Parte ${i + 1}/${segments.length}...`,
+        {
+          stage: 'scoring',
+          currentPart: i + 1,
+          totalParts: segments.length,
+          completedParts: completedMap.size + 1,
+        }
       );
 
       const sanitized = sanitizeSegmentOutput(
@@ -2932,7 +3256,9 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
         cleanedInformed,
         effectiveDockConfig,
         normalizedMode,
-        Boolean(parsedData?.__usedVideoClip)
+        Boolean(parsedData?.__usedVideoClip),
+        gabaritoIndexLabelsByCode,
+        rulebookSourceLabel
       );
       const usedLabel =
         candidate.apiKey === SERVER_GEMINI_KEY_TOKEN
@@ -2940,7 +3266,6 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
           : `Chave ${candidate.slotId} (${candidate.provider}:${candidate.model})`;
       lastUsedLabel = usedLabel;
 
-      // Never lock a suspicious 0-mission segment into checkpoint cache so retry starts fresh
       const suspiciousZeroResult =
         sanitized.missionsDetected.length === 0 &&
         (normalizedMode === 'full_round' || hasObservedMatActivityOrChanges(parsedData));

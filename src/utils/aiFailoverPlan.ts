@@ -6,6 +6,7 @@ export interface AiKeySlot {
   apiKey: string;
   provider: AiSlotProvider;
   autoDetected: boolean;
+  enabled?: boolean;
   preferredModel?: string;
 }
 
@@ -162,8 +163,8 @@ export function computeVideoSegments(params: {
     ];
   }
 
-  // Split any video > 22s into lean ~18s parts (up to 10 parts) so fast LEGO robot runs are never crammed or blurred
-  const partCount = windowDur <= 22 ? 1 : Math.min(10, Math.ceil(windowDur / 18));
+  // Split any video > 22s into lean ~18s parts (up to 24 parts, keeping even 10-min videos <= 25s/part)
+  const partCount = windowDur <= 22 ? 1 : Math.min(24, Math.ceil(windowDur / 18));
 
   const segLen = windowDur / partCount;
   const overlapSec = partCount > 1 ? 2.0 : 0;
@@ -196,7 +197,7 @@ export function buildFailoverRouteQueue(params: {
   isCooledDown?: (routeKey: string) => boolean;
 }): RouteCandidate[] {
   const activeSlots = params.slots
-    .filter((s) => Boolean(s.apiKey && s.apiKey.trim()))
+    .filter((s) => s.enabled !== false && Boolean(s.apiKey && s.apiKey.trim()))
     .sort((a, b) => a.id - b.id);
 
   const candidates: RouteCandidate[] = [];
@@ -237,10 +238,19 @@ export function buildFailoverRouteQueue(params: {
 
 export interface SanitizedMissionDetection {
   missionCode: string;
-  status: 'completed' | 'partial' | 'failed' | 'not_attempted';
+  status: 'completed' | 'partial' | 'failed' | 'not_attempted' | 'inconclusive';
   estimatedScore: number;
+  maxScore?: number;
   timestampEstimate?: string;
   evidenceDescription: string;
+  conditionsMet?: string[];
+  conditionsNotMet?: string[];
+  uncertainties?: string[];
+  criteriaApplied?: string[];
+  scoreJustification?: string;
+  referenceUsed?: string;
+  improvementSuggestion?: string;
+  scoreConflictResolved?: boolean;
   confidence: number;
   needsVerification?: boolean;
   verificationQuestion?: string;
@@ -310,9 +320,11 @@ export function mergeSegmentAnalyses(
       } else {
         const prevScore = Number(prev.estimatedScore) || 0;
         const currScore = Number(candidate.estimatedScore) || 0;
+        const currBeatsInconclusive = prev.status === 'inconclusive' && candidate.status !== 'inconclusive';
         if (
           currScore > prevScore ||
-          (currScore === prevScore && Number(candidate.confidence || 0) >= Number(prev.confidence || 0))
+          (currScore === prevScore &&
+            (currBeatsInconclusive || Number(candidate.confidence || 0) >= Number(prev.confidence || 0)))
         ) {
           const combinedEvidence =
             prev.evidenceDescription && candidate.evidenceDescription !== prev.evidenceDescription
@@ -323,6 +335,12 @@ export function mergeSegmentAnalyses(
             needsVerification: candidate.needsVerification,
             verificationQuestion: candidate.verificationQuestion,
             ruleReference: candidate.ruleReference || prev.ruleReference,
+            criteriaApplied:
+              candidate.criteriaApplied && candidate.criteriaApplied.length > 0
+                ? candidate.criteriaApplied
+                : prev.criteriaApplied,
+            referenceUsed: candidate.referenceUsed || prev.referenceUsed,
+            improvementSuggestion: candidate.improvementSuggestion || prev.improvementSuggestion,
             evidenceDescription: combinedEvidence.slice(0, 450),
           });
         }
@@ -365,8 +383,25 @@ export function mergeSegmentAnalyses(
     .join(' | ')
     .slice(0, 700);
 
+  const reportTotals = {
+    totalScore,
+    completedCount: mergedMissions.filter((m) => m.status === 'completed').length,
+    partialCount: mergedMissions.filter((m) => m.status === 'partial').length,
+    failedCount: mergedMissions.filter((m) => m.status === 'failed').length,
+    inconclusiveCount: mergedMissions.filter((m) => m.status === 'inconclusive').length,
+    conflictsResolvedCount: mergedMissions.filter((m) => m.scoreConflictResolved).length,
+  };
+
+  const doubtsList = mergedMissions
+    .filter((m) => m.needsVerification || m.status === 'inconclusive')
+    .map((m) => `${m.missionCode}: ${m.verificationQuestion || m.uncertainties?.[0] || 'Confirmar condição visual no vídeo.'}`);
+
+  const improvementSuggestions = mergedMissions
+    .map((m) => (m.improvementSuggestion ? `${m.missionCode}: ${m.improvementSuggestion}` : ''))
+    .filter(Boolean);
+
   return {
-    robotActionsObserved: mergedActions.slice(0, 18),
+    robotActionsObserved: mergedActions.slice(0, 24),
     matZonesAudit: mergedAudit || undefined,
     estimatedTotalScore: totalScore,
     totalTimeFormatted: formatTimeMMSS(finalSec),
@@ -389,6 +424,9 @@ export function mergeSegmentAnalyses(
       .join(' ')
       .slice(0, 600),
     missionsDetected: mergedMissions,
+    reportTotals,
+    doubtsList,
+    improvementSuggestions,
     usedGabarito: hasGabarito,
     usedRealVideo: partResults.some((p) => Boolean(p.sanitized?.usedVideoClip)),
     trainingRulesApplied,

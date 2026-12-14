@@ -1,4 +1,4 @@
-export type MissionStatus = 'not_attempted' | 'failed' | 'partial' | 'completed';
+export type MissionStatus = 'not_attempted' | 'failed' | 'partial' | 'completed' | 'inconclusive';
 
 export interface ScoringCriterion {
   id: string;
@@ -109,8 +109,17 @@ export interface AiMissionEvidence {
   missionCode: string;
   status: MissionStatus;
   estimatedScore: number;
+  maxScore?: number;
   confidence: number; // 0 to 100
   evidenceDescription: string;
+  conditionsMet?: string[];
+  conditionsNotMet?: string[];
+  uncertainties?: string[];
+  criteriaApplied?: string[];
+  scoreJustification?: string;
+  referenceUsed?: string;
+  improvementSuggestion?: string;
+  scoreConflictResolved?: boolean;
   timestampEstimate?: string;
   mechanismObservations?: string;
   needsVerification?: boolean;
@@ -141,6 +150,15 @@ export interface FolderMissionReference {
   >;
 }
 
+export interface AnalysisReportTotals {
+  totalScore: number;
+  completedCount: number;
+  partialCount: number;
+  failedCount: number;
+  inconclusiveCount: number;
+  conflictsResolvedCount: number;
+}
+
 export interface AiAnalysisResult {
   id: string;
   analyzedAt: string;
@@ -153,6 +171,9 @@ export interface AiAnalysisResult {
   mechanismNotes: string;
   estimatedTotalScore: number;
   missionsDetected: AiMissionEvidence[];
+  reportTotals?: AnalysisReportTotals;
+  doubtsList?: string[];
+  improvementSuggestions?: string[];
   rawFeedback?: string;
 }
 

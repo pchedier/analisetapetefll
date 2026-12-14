@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import {
   AiTrainingExample,
+  AnalysisReportTotals,
   DockLocation,
   FolderMissionReference,
   MatDockConfig,
@@ -30,6 +31,7 @@ import {
   Round,
   RulebookKnowledge,
 } from '../types/fll';
+import { computeReportTotals } from '../utils/bioglowScoringEngine';
 import { BIOGLOW_OFFICIAL_MISSIONS } from '../data/bioglowMissions';
 import {
   DEFAULT_BIOGLOW_RULEBOOK,
@@ -77,10 +79,19 @@ interface MatchAnalyzerViewProps {
 
 interface DetectedMissionItem {
   missionCode: string;
-  status: 'completed' | 'partial' | 'failed' | 'not_attempted';
+  status: 'completed' | 'partial' | 'failed' | 'inconclusive' | 'not_attempted';
   estimatedScore: number;
+  maxScore?: number;
   timestampEstimate?: string;
   evidenceDescription: string;
+  conditionsMet?: string[];
+  conditionsNotMet?: string[];
+  uncertainties?: string[];
+  criteriaApplied?: string;
+  scoreJustification?: string;
+  referenceUsed?: string;
+  improvementSuggestion?: string;
+  scoreConflictResolved?: boolean;
   confidence?: number;
   needsVerification?: boolean;
   verificationQuestion?: string;
@@ -98,6 +109,9 @@ interface AnalysisResultData {
   trajectoryNotes: string;
   mechanismNotes: string;
   missionsDetected: DetectedMissionItem[];
+  reportTotals?: AnalysisReportTotals;
+  doubtsList?: string[];
+  improvementSuggestions?: string[];
   modelUsed?: string;
   modelsUsedHistory?: string[];
   usedGabarito?: boolean;
@@ -198,7 +212,9 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
   const recordStartedAtRef = useRef<number>(0);
   const activeAbortRef = useRef<AbortController | null>(null);
 
-  const configuredKeys = activeKeySlots.filter((s) => Boolean(s.apiKey.trim()));
+  const configuredKeys = activeKeySlots.filter(
+    (s) => s.enabled !== false && Boolean(s.apiKey.trim())
+  );
   const hasAiAccess = configuredKeys.length > 0 || serverGeminiConfigured;
   const validGabaritoKeys = Object.keys(references).filter(
     (code) => validateMissionReference(references[code]).isValid
@@ -208,6 +224,7 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
     (sum, m) => sum + (Number(m.estimatedScore) || 0),
     0
   );
+  const liveTotals = computeReportTotals(editableMissions as any);
   const verificationPendingCount = editableMissions.filter((m) => m.needsVerification).length;
 
   const plannedSegments =
@@ -1273,6 +1290,35 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
                     style={{ width: `${Math.max(4, analysisPercent)}%` }}
                   />
                 </div>
+                <div className="grid grid-cols-4 gap-1.5 pt-1 text-[10px] font-mono">
+                  {(
+                    [
+                      { id: 'upload', label: '1. Envio' },
+                      { id: 'video_prep', label: '2. Quadros' },
+                      { id: 'visual_ai', label: '3. Visão IA' },
+                      { id: 'scoring', label: '4. Regras' },
+                    ] as const
+                  ).map((stepItem, idx) => {
+                    const order = ['upload', 'video_prep', 'visual_ai', 'scoring'];
+                    const activeIdx = Math.max(0, order.indexOf(telemetry?.stage || 'upload'));
+                    const isDone = idx < activeIdx;
+                    const isCurrent = idx === activeIdx;
+                    return (
+                      <div
+                        key={stepItem.id}
+                        className={`px-2 py-1 rounded border text-center truncate ${
+                          isCurrent
+                            ? 'border-cyan-500/60 bg-cyan-500/10 text-cyan-300'
+                            : isDone
+                            ? 'border-emerald-600/40 bg-emerald-950/20 text-emerald-400'
+                            : 'border-slate-800 bg-[#090d16] text-slate-500'
+                        }`}
+                      >
+                        {stepItem.label}
+                      </div>
+                    );
+                  })}
+                </div>
                 {telemetry?.activeModel && (
                   <p className="text-[11px] font-mono text-slate-400">
                     {telemetry.totalParts && telemetry.totalParts > 1
@@ -1352,25 +1398,67 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
             </div>
 
             {result && (
-              <button
-                type="button"
-                onClick={handleCopySummary}
-                className="px-3 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 inline-flex items-center gap-1.5 shrink-0"
-              >
-                {copiedSummary ? (
-                  <>
-                    <Check className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>Copiado</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-3.5 h-3.5 text-slate-400" />
-                    <span>Copiar</span>
-                  </>
-                )}
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={isAnalyzing}
+                  onClick={() => {
+                    if (mediaFile) clearVideoAnalysisCheckpoint(mediaFile);
+                    void runAnalysis(true, true);
+                  }}
+                  className="px-2.5 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 disabled:opacity-40"
+                >
+                  Reanalisar
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCopySummary}
+                  className="px-3 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 inline-flex items-center gap-1.5"
+                >
+                  {copiedSummary ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>Copiado</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5 text-slate-400" />
+                      <span>Copiar</span>
+                    </>
+                  )}
+                </button>
+              </div>
             )}
           </div>
+
+          {result && (
+            <div className="grid grid-cols-4 gap-2 text-center border-b border-slate-800/80 pb-3">
+              <div className="fd-surface-inset rounded-md py-2 px-1">
+                <div className="font-mono text-sm font-bold text-emerald-400 tabular-nums">
+                  {liveTotals.completedCount}
+                </div>
+                <div className="text-[10px] text-slate-400">Concluídas</div>
+              </div>
+              <div className="fd-surface-inset rounded-md py-2 px-1">
+                <div className="font-mono text-sm font-bold text-cyan-300 tabular-nums">
+                  {liveTotals.partialCount}
+                </div>
+                <div className="text-[10px] text-slate-400">Parciais</div>
+              </div>
+              <div className="fd-surface-inset rounded-md py-2 px-1">
+                <div className="font-mono text-sm font-bold text-rose-400 tabular-nums">
+                  {liveTotals.failedCount}
+                </div>
+                <div className="text-[10px] text-slate-400">Não concl.</div>
+              </div>
+              <div className="fd-surface-inset rounded-md py-2 px-1">
+                <div className="font-mono text-sm font-bold text-amber-300 tabular-nums">
+                  {liveTotals.inconclusiveCount}
+                </div>
+                <div className="text-[10px] text-slate-400">Inconclusivas</div>
+              </div>
+            </div>
+          )}
 
           {!result ? (
             <div className="py-12 text-center space-y-2">
@@ -1459,10 +1547,28 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
                     const meta = BIOGLOW_OFFICIAL_MISSIONS.find(
                       (m) => m.code === item.missionCode
                     );
+                    const maxS = item.maxScore || meta?.maxScore || 30;
+                    const statusText =
+                      item.status === 'completed'
+                        ? 'Concluída'
+                        : item.status === 'partial'
+                        ? 'Parcial'
+                        : item.status === 'inconclusive'
+                        ? 'Inconclusiva'
+                        : 'Não concluída';
+                    const statusColor =
+                      item.status === 'completed'
+                        ? 'text-emerald-400'
+                        : item.status === 'partial'
+                        ? 'text-cyan-300'
+                        : item.status === 'inconclusive'
+                        ? 'text-amber-300'
+                        : 'text-rose-400';
+
                     return (
                       <div key={item.missionCode} className="py-3 space-y-2">
                         <div className="flex items-start justify-between gap-3">
-                          <div className="min-w-0 space-y-0.5">
+                          <div className="min-w-0 space-y-1">
                             <div className="flex items-center gap-2 text-xs flex-wrap">
                               <span className="font-mono font-bold text-cyan-300">
                                 {item.missionCode}
@@ -1470,9 +1576,12 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
                               <span className="font-semibold text-white truncate">
                                 {meta?.name || item.missionCode}
                               </span>
-                              {item.status === 'failed' && item.estimatedScore === 0 && (
-                                <span className="font-mono text-[10px] text-amber-300">
-                                  · Tentada (0 pts)
+                              <span className={`font-mono text-[10px] font-semibold ${statusColor}`}>
+                                · {statusText}
+                              </span>
+                              {item.scoreConflictResolved && (
+                                <span className="font-mono text-[10px] text-emerald-300">
+                                  · Regra corrigiu 0 pts
                                 </span>
                               )}
                               {item.timestampEstimate && (
@@ -1484,9 +1593,25 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
                                 </>
                               )}
                             </div>
-                            <p className="text-xs text-slate-400 leading-relaxed">
+                            <p className="text-xs text-slate-300 leading-relaxed">
                               {item.evidenceDescription}
                             </p>
+                            {(item.criteriaApplied || item.scoreJustification) && (
+                              <p className="text-[11px] text-slate-400 leading-relaxed">
+                                <strong className="text-slate-300">Critério:</strong>{' '}
+                                {item.criteriaApplied || item.scoreJustification}
+                              </p>
+                            )}
+                            {item.referenceUsed && (
+                              <p className="text-[11px] font-mono text-slate-500">
+                                Ref: {item.referenceUsed}
+                              </p>
+                            )}
+                            {item.improvementSuggestion && (
+                              <p className="text-[11px] text-cyan-300/90">
+                                Dica robô: {item.improvementSuggestion}
+                              </p>
+                            )}
                           </div>
 
                           <div className="flex items-center gap-1.5 shrink-0">
@@ -1498,8 +1623,9 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
                             >
                               <Minus className="w-3 h-3" />
                             </button>
-                            <span className="font-mono text-sm font-bold text-white w-10 text-center">
+                            <span className="font-mono text-xs font-bold text-white min-w-[3.2rem] text-center tabular-nums">
                               {item.estimatedScore}
+                              <span className="text-slate-500 font-normal">/{maxS}</span>
                             </span>
                             <button
                               type="button"
@@ -1538,6 +1664,37 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
                       </div>
                     );
                   })}
+                </div>
+              )}
+
+              {/* Doubts & Robot Improvement Suggestions */}
+              {((result.doubtsList && result.doubtsList.length > 0) ||
+                (result.improvementSuggestions && result.improvementSuggestions.length > 0)) && (
+                <div className="fd-surface-inset rounded-lg p-3.5 space-y-2.5 text-xs">
+                  {result.doubtsList && result.doubtsList.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="font-semibold text-amber-300">
+                        Dúvidas e pontos inconclusivos
+                      </div>
+                      <ul className="list-disc list-inside space-y-0.5 text-slate-300">
+                        {result.doubtsList.map((d, idx) => (
+                          <li key={idx}>{d}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {result.improvementSuggestions && result.improvementSuggestions.length > 0 && (
+                    <div className="space-y-1 pt-1 border-t border-slate-800/80">
+                      <div className="font-semibold text-cyan-300">
+                        Sugestões de melhoria no robô e estratégia
+                      </div>
+                      <ul className="list-disc list-inside space-y-0.5 text-slate-300">
+                        {result.improvementSuggestions.map((s, idx) => (
+                          <li key={idx}>{s}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                 </div>
               )}
 

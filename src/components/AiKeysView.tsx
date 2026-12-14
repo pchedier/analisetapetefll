@@ -29,8 +29,9 @@ const GEMINI_PRIORITY_OPTIONS = [
   { id: 'auto', label: 'Automático (Maior precisão + backup anti-503)' },
   { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (Alta precisão)' },
   { id: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash (Padrão vídeo)' },
-  { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash-Lite (Mais rápido)' },
-  { id: 'gemma-3-27b-it', label: 'Gemma 3 27B (Alternativa)' },
+  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (Alta velocidade)' },
+  { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash-Lite (Reserva rápida)' },
+  { id: 'gemma-4-31b-it', label: 'Gemma 4 31B (Backup visão)' },
 ];
 
 export const AiKeysView: React.FC<AiKeysViewProps> = ({
@@ -134,7 +135,7 @@ export const AiKeysView: React.FC<AiKeysViewProps> = ({
   const handleClearSlot = (slotId: 1 | 2 | 3) => {
     const next = slots.map((s) =>
       s.id === slotId
-        ? { ...s, apiKey: '', autoDetected: true, provider: 'gemini' as AiSlotProvider }
+        ? { ...s, apiKey: '', autoDetected: true, enabled: true, provider: 'gemini' as AiSlotProvider }
         : s
     );
     persistSlots(next);
@@ -142,7 +143,18 @@ export const AiKeysView: React.FC<AiKeysViewProps> = ({
     onShowToast(`Chave ${slotId} removida.`, 'info');
   };
 
-  const activeCount = slots.filter((s) => Boolean(s.apiKey.trim())).length;
+  const handleToggleEnabled = (slotId: 1 | 2 | 3) => {
+    const target = slots.find((s) => s.id === slotId);
+    const nextEnabled = target?.enabled === false;
+    const next = slots.map((s) => (s.id === slotId ? { ...s, enabled: nextEnabled } : s));
+    persistSlots(next);
+    onShowToast(
+      `Chave ${slotId} ${nextEnabled ? 'ativada para uso nas análises.' : 'desativada temporariamente.'}`,
+      'info'
+    );
+  };
+
+  const activeCount = slots.filter((s) => s.enabled !== false && Boolean(s.apiKey.trim())).length;
 
   return (
     <div className="max-w-4xl mx-auto space-y-6">
@@ -192,7 +204,20 @@ export const AiKeysView: React.FC<AiKeysViewProps> = ({
                   </span>
                 </div>
 
-                <div className="text-xs flex items-center gap-2">
+                <div className="text-xs flex items-center gap-3">
+                  {hasStored && (
+                    <button
+                      type="button"
+                      onClick={() => handleToggleEnabled(slot.id)}
+                      className={`px-2.5 py-1 rounded border font-medium transition-colors ${
+                        slot.enabled === false
+                          ? 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
+                          : 'bg-emerald-950/40 border-emerald-700/60 text-emerald-300 hover:bg-emerald-950/60'
+                      }`}
+                    >
+                      {slot.enabled === false ? 'Desativada' : 'Ativa'}
+                    </button>
+                  )}
                   {status.state === 'valid' && (
                     <span className="inline-flex items-center gap-1 text-emerald-400 font-medium">
                       <CheckCircle2 className="w-3.5 h-3.5" />

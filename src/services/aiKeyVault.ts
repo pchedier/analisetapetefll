@@ -18,6 +18,7 @@ function defaultSlot(id: 1 | 2 | 3): AiKeySlot {
     apiKey: '',
     provider: 'gemini',
     autoDetected: true,
+    enabled: true,
     preferredModel: 'auto',
   };
 }
@@ -49,6 +50,7 @@ export function loadAiKeyVault(): AiKeySlot[] {
             apiKey: key,
             provider,
             autoDetected,
+            enabled: item.enabled !== false,
             preferredModel: String(item.preferredModel || 'auto'),
           };
         });
@@ -72,6 +74,7 @@ export function loadAiKeyVault(): AiKeySlot[] {
           apiKey: entry.apiKey,
           provider: entry.provider,
           autoDetected: true,
+          enabled: true,
         };
       });
       saveAiKeyVault(base);
@@ -98,16 +101,17 @@ export function saveAiKeyVault(slots: AiKeySlot[]): void {
         apiKey,
         provider,
         autoDetected,
+        enabled: src.enabled !== false,
         preferredModel: src.preferredModel || 'auto',
       };
     });
 
     localStorage.setItem(AI_KEY_VAULT_STORAGE_KEY, JSON.stringify(normalized));
 
-    // Mirror first configured key of each provider type for backward compatibility
-    const firstGem = normalized.find((s) => s.apiKey && s.provider === 'gemini')?.apiKey || '';
-    const firstOr = normalized.find((s) => s.apiKey && s.provider === 'openrouter')?.apiKey || '';
-    const firstGroq = normalized.find((s) => s.apiKey && s.provider === 'groq')?.apiKey || '';
+    // Mirror first enabled & configured key of each provider type for backward compatibility
+    const firstGem = normalized.find((s) => s.enabled !== false && s.apiKey && s.provider === 'gemini')?.apiKey || '';
+    const firstOr = normalized.find((s) => s.enabled !== false && s.apiKey && s.provider === 'openrouter')?.apiKey || '';
+    const firstGroq = normalized.find((s) => s.enabled !== false && s.apiKey && s.provider === 'groq')?.apiKey || '';
 
     if (firstGem) localStorage.setItem(GEMINI_API_KEY_STORAGE_KEY, firstGem);
     else localStorage.removeItem(GEMINI_API_KEY_STORAGE_KEY);
@@ -123,7 +127,7 @@ export function saveAiKeyVault(slots: AiKeySlot[]): void {
 }
 
 export function getActiveVaultSlots(): AiKeySlot[] {
-  return loadAiKeyVault().filter((s) => Boolean(s.apiKey.trim()));
+  return loadAiKeyVault().filter((s) => s.enabled !== false && Boolean(s.apiKey.trim()));
 }
 
 export function hasAnyVaultKey(): boolean {

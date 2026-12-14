@@ -135,35 +135,47 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (Object.keys(folderReferences).length === 0) {
-      const wasCleared = localStorage.getItem('francodroid_gabarito_cleared') === '1';
-      if (!wasCleared) {
-        hasBackendServer().then(async (hasServer) => {
-          if (hasServer) {
-            try {
-              const r = await fetch('./api/gabarito');
-              const d = await r.json();
-              if (d?.references && Object.keys(d.references).length > 0) {
-                setFolderReferences(d.references);
-                try {
-                  localStorage.setItem(LOCAL_FOLDER_STORAGE_KEY, JSON.stringify(d.references));
-                } catch {}
-                return;
-              }
-            } catch {}
+    const wasCleared = localStorage.getItem('francodroid_gabarito_cleared') === '1';
+    if (wasCleared) return;
+
+    hasBackendServer().then(async (hasServer) => {
+      let mergedRefs: Record<string, FolderMissionReference> = { ...folderReferences };
+
+      if (hasServer && Object.keys(mergedRefs).length === 0) {
+        try {
+          const r = await fetch('./api/gabarito');
+          const d = await r.json();
+          if (d?.references && Object.keys(d.references).length > 0) {
+            mergedRefs = { ...mergedRefs, ...d.references };
           }
-          try {
-            const staticGab = await loadStaticTeamGabarito();
-            if (staticGab?.references && Object.keys(staticGab.references).length > 0) {
-              setFolderReferences(staticGab.references);
+        } catch {}
+      }
+
+      // Always enrich any missing missions from bundled static team-gabarito.json (M01-M13)
+      if (Object.keys(mergedRefs).length < 12) {
+        try {
+          const staticGab = await loadStaticTeamGabarito();
+          if (staticGab?.references) {
+            let added = false;
+            for (const code of Object.keys(staticGab.references)) {
+              if (!mergedRefs[code]) {
+                mergedRefs[code] = staticGab.references[code];
+                added = true;
+              }
+            }
+            if (added || Object.keys(folderReferences).length === 0) {
+              setFolderReferences(mergedRefs);
               try {
-                localStorage.setItem(LOCAL_FOLDER_STORAGE_KEY, JSON.stringify(staticGab.references));
+                localStorage.setItem(LOCAL_FOLDER_STORAGE_KEY, JSON.stringify(mergedRefs));
               } catch {}
             }
-          } catch {}
-        });
+          }
+        } catch {}
+      } else if (Object.keys(folderReferences).length === 0 && Object.keys(mergedRefs).length > 0) {
+        setFolderReferences(mergedRefs);
       }
-    }
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleUpdateReferences = (updated: Record<string, FolderMissionReference>) => {
@@ -388,7 +400,7 @@ export default function App() {
     showToast('Livro de Regras restaurado para o banco oficial BIOGLOW.', 'info');
   };
 
-  const activeKeysCount = keySlots.filter((s) => Boolean(s.apiKey.trim())).length;
+  const activeKeysCount = keySlots.filter((s) => s.enabled !== false && Boolean(s.apiKey.trim())).length;
 
   return (
     <div className="min-h-screen bg-[#090d16] text-slate-100 flex flex-col selection:bg-cyan-500/30 selection:text-cyan-200">

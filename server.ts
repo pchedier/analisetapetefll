@@ -989,15 +989,15 @@ const EXCLUDED_MODEL_KEYWORDS = [
 ];
 
 const PREFERRED_MODEL_ORDER = [
-  'gemini-4-hydrogen',
   'gemini-3.5-flash',
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
   'gemini-3.1-flash-lite-preview',
-  'gemini-3.8-flash',
-  'gemini-3.7-flash',
   'gemma-4-31b-it',
   'gemma-4-26b-a4b-it',
+  'gemini-3.8-flash',
+  'gemini-3.7-flash',
+  'gemini-4-hydrogen',
 ];
 
 function rankAndFilterGeminiModels(rawModels: any[]): string[] {
@@ -1041,12 +1041,11 @@ function rankAndFilterGeminiModels(rawModels: any[]): string[] {
 }
 
 const DEFAULT_SERVER_FALLBACK_MODELS = [
-  'gemini-4-hydrogen',
   'gemini-3.5-flash',
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
-  'gemini-3.8-flash',
   'gemma-4-31b-it',
+  'gemini-3.8-flash',
 ];
 
 async function discoverAvailableGeminiModels(apiKey: string): Promise<string[]> {
@@ -1316,6 +1315,29 @@ app.post('/api/ai/gemini/generate-part', async (req: Request, res: Response): Pr
                   estimatedScore: { type: Type.NUMBER },
                   timestampEstimate: { type: Type.STRING },
                   evidenceDescription: { type: Type.STRING },
+                  conditionsMet: {
+                    type: Type.ARRAY,
+                    description: 'Condições visuais objetivas cumpridas nesta missão conforme o Livro BIOGLOW.',
+                    items: { type: Type.STRING },
+                  },
+                  conditionsNotMet: {
+                    type: Type.ARRAY,
+                    description: 'Condições não cumpridas ou restrições violadas observadas.',
+                    items: { type: Type.STRING },
+                  },
+                  uncertainties: {
+                    type: Type.ARRAY,
+                    description: 'Oclusões, dúvidas visuais ou limites difíceis de confirmar pela câmera.',
+                    items: { type: Type.STRING },
+                  },
+                  referenceUsed: {
+                    type: Type.STRING,
+                    description: 'Referência do gabarito ou regra do livro comparada.',
+                  },
+                  improvementSuggestion: {
+                    type: Type.STRING,
+                    description: 'Sugestão curta e prática para melhorar o anexo/estratégia nesta missão.',
+                  },
                   confidence: { type: Type.NUMBER },
                   needsVerification: { type: Type.BOOLEAN },
                   verificationQuestion: { type: Type.STRING },
@@ -1428,6 +1450,65 @@ app.post('/api/ai/gemini/generate-part', async (req: Request, res: Response): Pr
     res.status(httpStatus).json({
       error: rawMsg || 'Falha ao consultar Gemini no servidor.',
       code: httpStatus,
+    });
+  }
+});
+
+// Segregated backend proxy for OpenRouter / Groq Vision providers (never mixes keys across providers)
+app.post('/api/ai/provider-vision', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const provider = String(req.body?.provider || '').trim().toLowerCase();
+    const apiKey = String(req.body?.apiKey || '').trim();
+    const payload = req.body?.payload;
+
+    if (!apiKey || apiKey.length < 12 || apiKey.length > 512) {
+      res.status(401).json({ error: 'Chave de provedor inválida.', code: 401 });
+      return;
+    }
+
+    let endpoint = '';
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    };
+
+    if (provider === 'groq') {
+      endpoint = 'https://api.groq.com/openai/v1/chat/completions';
+    } else if (provider === 'openrouter') {
+      endpoint = 'https://openrouter.ai/api/v1/chat/completions';
+      headers['HTTP-Referer'] = String(req.headers.origin || 'https://francodroid-fll.local');
+      headers['X-Title'] = 'FrancoDroid FLL Analytics';
+    } else {
+      res.status(400).json({ error: 'Provedor não suportado para proxy.', code: 400 });
+      return;
+    }
+
+    if (!payload || typeof payload !== 'object' || !payload.model || !Array.isArray(payload.messages)) {
+      res.status(400).json({ error: 'Payload inválido para visão.', code: 400 });
+      return;
+    }
+
+    const upstream = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(42000),
+    });
+
+    const data: any = await upstream.json().catch(() => ({}));
+    if (!upstream.ok) {
+      res.status(upstream.status).json({
+        error: data?.error?.message || `HTTP ${upstream.status}`,
+        code: upstream.status,
+      });
+      return;
+    }
+
+    res.json(data);
+  } catch (err: any) {
+    res.status(500).json({
+      error: err?.message || 'Falha ao consultar provedor externo.',
+      code: 500,
     });
   }
 });
@@ -3347,13 +3428,13 @@ app.post('/api/video/prepare-analysis', handleMediaUpload, async (req: Request, 
     sessionDir = candidateSessionDir;
     fs.mkdirSync(sessionDir, { recursive: true });
 
-    const preparedSegments = await mapWithConcurrency(segmentsSpec, 2, async (seg): Promise<PreparedVideoSegment> => {
+    const preparedSegments = await mapWithConcurrency(segmentsSpec, 3, async (seg): Promise<PreparedVideoSegment> => {
       const clipSpan = Math.max(1.2, seg.endSec - seg.startSec);
       const mp4Path = path.resolve(sessionDir!, `seg_${seg.index}.mp4`);
       if (!mp4Path.startsWith(sessionDir! + path.sep)) {
         throw new Error('Caminho de segmento inválido.');
       }
-      const targetFps = clipSpan <= 14 ? 5 : 4;
+      const targetFps = clipSpan <= 14 ? 4 : 3;
 
       let mp4SizeBytes = 0;
       try {
@@ -3368,13 +3449,13 @@ app.post('/api/video/prepare-analysis', handleMediaUpload, async (req: Request, 
             '-t',
             clipSpan.toFixed(2),
             '-vf',
-            `scale='min(854,iw)':-2,fps=${targetFps}`,
+            `scale='min(720,iw)':-2,fps=${targetFps}`,
             '-c:v',
             'libx264',
             '-preset',
             'ultrafast',
             '-crf',
-            '24',
+            '25',
             '-pix_fmt',
             'yuv420p',
             '-an',
@@ -3382,7 +3463,7 @@ app.post('/api/video/prepare-analysis', handleMediaUpload, async (req: Request, 
             '+faststart',
             mp4Path,
           ],
-          { timeout: 50000 }
+          { timeout: 45000 }
         );
         const st = await fs.promises.stat(mp4Path).catch(() => null);
         mp4SizeBytes = st && st.size > 1000 ? st.size : 0;
@@ -3660,6 +3741,29 @@ Códigos válidos: [${allowedCodesList.join(', ')}]. Retorne estritamente JSON v
                   estimatedScore: { type: Type.NUMBER },
                   timestampEstimate: { type: Type.STRING },
                   evidenceDescription: { type: Type.STRING },
+                  conditionsMet: {
+                    type: Type.ARRAY,
+                    description: 'Condições visuais objetivas cumpridas nesta missão conforme o Livro BIOGLOW.',
+                    items: { type: Type.STRING },
+                  },
+                  conditionsNotMet: {
+                    type: Type.ARRAY,
+                    description: 'Condições não cumpridas ou restrições violadas observadas.',
+                    items: { type: Type.STRING },
+                  },
+                  uncertainties: {
+                    type: Type.ARRAY,
+                    description: 'Oclusões, dúvidas visuais ou limites difíceis de confirmar pela câmera.',
+                    items: { type: Type.STRING },
+                  },
+                  referenceUsed: {
+                    type: Type.STRING,
+                    description: 'Referência do gabarito ou regra do livro comparada.',
+                  },
+                  improvementSuggestion: {
+                    type: Type.STRING,
+                    description: 'Sugestão curta e prática para melhorar o anexo/estratégia nesta missão.',
+                  },
                   confidence: { type: Type.NUMBER },
                   needsVerification: { type: Type.BOOLEAN },
                   verificationQuestion: { type: Type.STRING },
@@ -3782,6 +3886,14 @@ Códigos válidos: [${allowedCodesList.join(', ')}]. Retorne estritamente JSON v
       }
     }
   }
+});
+
+// Explicit API 404 JSON guard so /api/* routes never fall through to Vite/static middleware (preventing 405/HTML leaks)
+app.all('/api/*', (req: Request, res: Response) => {
+  res.status(404).json({
+    error: `Rota de API não encontrada (${req.method} ${req.path}).`,
+    code: 404,
+  });
 });
 
 // Configure Vite middleware in development or serve static in production
