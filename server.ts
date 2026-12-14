@@ -15,7 +15,14 @@ import { BIOGLOW_OFFICIAL_MISSIONS } from './src/data/bioglowMissions.ts';
 import { DEFAULT_BIOGLOW_RULEBOOK } from './src/data/bioglowRulebook.ts';
 import type { RulebookKnowledge } from './src/types/fll.ts';
 import { TEAM_DRIVE_GABARITO_URL } from './src/data/teamConfig.ts';
-import { computeVideoSegments, type CaptureAnalysisMode } from './src/utils/aiFailoverPlan.ts';
+import {
+  computeVideoSegments,
+  extractRawMissionsArray,
+  normalizeConfidencePercent,
+  normalizeMissionCode,
+  parseScoreNumber,
+  type CaptureAnalysisMode,
+} from './src/utils/aiFailoverPlan.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -370,6 +377,8 @@ function readRulebookKnowledge(): RulebookKnowledge {
     const raw = fs.readFileSync(rulebookFilePath, 'utf-8');
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return base;
+    // Always serve fresh in-code DEFAULT_BIOGLOW_RULEBOOK unless user explicitly uploaded an official PDF
+    if (parsed.source !== 'built_in_plus_pdf') return base;
     const mergedMissions = { ...base.missions };
     if (parsed.missions && typeof parsed.missions === 'object') {
       for (const code of Object.keys(parsed.missions)) {
@@ -983,16 +992,12 @@ const PREFERRED_MODEL_ORDER = [
   'gemini-4-hydrogen',
   'gemini-3.5-flash',
   'gemini-3.5-flash-lite',
-  'gemini-3.1-flash',
   'gemini-3.1-flash-lite',
   'gemini-3.1-flash-lite-preview',
-  'gemini-2.5-flash',
-  'gemini-3-flash',
-  'gemini-3-flash-preview',
-  'gemini-2.5-flash-lite',
-  'gemma-3-27b-it',
-  'gemma-3-12b-it',
   'gemini-3.8-flash',
+  'gemini-3.7-flash',
+  'gemma-4-31b-it',
+  'gemma-4-26b-a4b-it',
 ];
 
 function rankAndFilterGeminiModels(rawModels: any[]): string[] {
@@ -1009,8 +1014,10 @@ function rankAndFilterGeminiModels(rawModels: any[]): string[] {
       .trim();
     if (!cleanName) continue;
     const lower = cleanName.toLowerCase();
-    if (!lower.startsWith('gemini-') && !lower.startsWith('gemma-3-')) continue;
-    if (lower.startsWith('gemma-3-') && !lower.includes('27b') && !lower.includes('12b')) continue;
+    const isGemini = lower.startsWith('gemini-');
+    const isGemma4 = lower.startsWith('gemma-4-');
+    const isGemma3Vision = lower.startsWith('gemma-3-') && (lower.includes('27b') || lower.includes('12b'));
+    if (!isGemini && !isGemma4 && !isGemma3Vision) continue;
     if (EXCLUDED_MODEL_KEYWORDS.some((kw) => lower.includes(kw))) continue;
 
     validNames.push(cleanName);
@@ -1038,15 +1045,15 @@ const DEFAULT_SERVER_FALLBACK_MODELS = [
   'gemini-3.5-flash',
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
-  'gemini-2.5-flash',
-  'gemma-3-27b-it',
+  'gemini-3.8-flash',
+  'gemma-4-31b-it',
 ];
 
 async function discoverAvailableGeminiModels(apiKey: string): Promise<string[]> {
   const cacheKey = hashApiKey(apiKey);
   const cached = discoveredModelsCache.get(cacheKey);
   if (cached && Date.now() - cached.fetchedAt < 10 * 60 * 1000 && cached.models.length > 0) {
-    return cached.models.slice(0, 7);
+    return cached.models.slice(0, 8);
   }
 
   try {
@@ -1063,10 +1070,12 @@ async function discoverAvailableGeminiModels(apiKey: string): Promise<string[]> 
       const ranked = rankAndFilterGeminiModels(data?.models || []);
       if (ranked.length > 0) {
         const top = ranked.slice(0, 6);
+        const lite35 = ranked.find((m) => m.includes('3.5-flash-lite'));
+        if (lite35 && !top.includes(lite35)) top.push(lite35);
         const lite31 = ranked.find((m) => m.includes('3.1-flash-lite'));
         if (lite31 && !top.includes(lite31)) top.push(lite31);
-        const gemma27 = ranked.find((m) => m.startsWith('gemma-3-27b'));
-        if (gemma27 && !top.includes(gemma27)) top.push(gemma27);
+        const gemma4 = ranked.find((m) => m.startsWith('gemma-4-31b')) || ranked.find((m) => m.startsWith('gemma-4-'));
+        if (gemma4 && !top.includes(gemma4)) top.push(gemma4);
         const finalList = Array.from(new Set(top)).slice(0, 8);
         discoveredModelsCache.set(cacheKey, { models: finalList, fetchedAt: Date.now() });
         console.log('[FrancoDroid AI] Modelos priorizados (precisão -> backup):', finalList);
@@ -1262,8 +1271,8 @@ app.post('/api/ai/gemini/generate-part', async (req: Request, res: Response): Pr
     const isExecutionMode = rawCaptureMode === 'execution' || rawCaptureMode === 'robot_action';
 
     const modeSystemClause = isExecutionMode
-      ? 'MODO EXECUÇÃO DO ROBÔ: observe primeiro TODAS as ações do robô em "robotActionsObserved" e depois pontue EXCLUSIVAMENTE as missões em que o robô ou seus anexos tocaram, moveram, acionaram ou alteraram peças no tapete. NÃO inclua missões intocadas (como M10 parada intacta).'
-      : 'MODO ROUND COMPLETO (TAPETE INTEIRO): observe primeiro as ações em "robotActionsObserved", depois audite em "matZonesAudit" as 4 regiões do tapete (Oeste/Esquerda, Centro/Árvore, Leste/Direita e Bases Mina/Cidade/Fazenda) e pontue TODAS as missões visíveis dentro da lista permitida (incluindo M10 se a aranha e o caracol estiverem intactos na posição inicial).';
+      ? 'MODO EXECUÇÃO DO ROBÔ: compare início vs meio vs fim na mídia e pontue TODAS as missões que o robô/anexos tocaram, moveram, acionaram ou alteraram — inclusive quando o chassi do robô tapar o mecanismo na hora do impacto ou quando mãos humanas ajustarem o robô dentro da Zona de Lançamento entre saídas! NÃO inclua M10 intacta sem contato.'
+      : 'MODO ROUND COMPLETO (TAPETE INTEIRO): observe primeiro as ações em "robotActionsObserved", depois audite em "matZonesAudit" as 4 regiões do tapete (Oeste, Centro/Árvore, Leste e Bases M13-M15) e pontue TODAS as missões pontuáveis visíveis entre M01 e M15 (incluindo M10 se a aranha e o caracol estiverem intactos na posição inicial).';
 
     const aiClient = createServerGeminiClient(resolvedKey);
     const isGemma = rawModel.startsWith('gemma-');
@@ -1272,7 +1281,7 @@ app.post('/api/ai/gemini/generate-part', async (req: Request, res: Response): Pr
       if (isGemma) return { temperature: 0.1 };
       const cfg: any = {
         temperature: 0.1,
-        systemInstruction: `Você é o Árbitro Chefe oficial da FIRST LEGO League (Temporada BIOGLOW), rigorosamente treinado no Livro de Regras do Robot Game e na posição exata de cada modelo no tapete. ${modeSystemClause} NUNCA omita missões realizadas nem retorne 0 pontos em silêncio quando houver movimentação do robô ou mudança visível nos modelos dentro de [${allowedCodesList.join(', ')}]. Primeiro preencha "robotActionsObserved" e "matZonesAudit" observando objetivamente o que acontece na mídia; em seguida preencha "missionsDetected" com o código exato ("M01".."M15"), pontuação válida e evidência. Quando houver dúvida visual real (ex.: contato limite com o tapete, equipamento encostando no fim ou base oculta), pontue a condição provável e defina needsVerification = true com uma verificationQuestion objetiva em português e cite a regra em ruleReference. Retorne estritamente JSON válido.`,
+        systemInstruction: `Você é o Árbitro Chefe oficial da FIRST LEGO League (Temporada BIOGLOW), rigorosamente treinado no Livro de Regras do Robot Game e na posição exata de cada modelo no tapete. ${modeSystemClause} NUNCA exija câmera lenta do pino encostando se o chassi tapou a peça ou se a peça mudou de estado — compare antes vs depois e pontue todas as missões dentro de [${allowedCodesList.join(', ')}]! Quando houver dúvida visual real (ex.: contato limite com o tapete, se já estava pontuada ou base oculta), pontue a condição provável e defina needsVerification = true com uma verificationQuestion objetiva em português e cite a regra em ruleReference. Retorne estritamente JSON válido.`,
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -1280,13 +1289,13 @@ app.post('/api/ai/gemini/generate-part', async (req: Request, res: Response): Pr
             robotActionsObserved: {
               type: Type.ARRAY,
               description:
-                'Lista cronológica curta do que o robô/anexos fizeram e quais regiões/modelos do tapete mudaram de estado.',
+                'Lista cronológica do trajeto do robô/anexos e quais regiões/modelos do tapete mudaram de estado.',
               items: { type: Type.STRING },
             },
             matZonesAudit: {
               type: Type.STRING,
               description:
-                'Resumo da inspeção visual das 4 regiões (Oeste, Centro/Árvore, Leste, Bases M13/M14/M15).',
+                'Resumo antes vs depois das 4 regiões (Oeste, Centro/Árvore, Leste, Bases M13/M14/M15).',
             },
             estimatedTotalScore: { type: Type.NUMBER },
             totalTimeFormatted: { type: Type.STRING },
@@ -1320,28 +1329,23 @@ app.post('/api/ai/gemini/generate-part', async (req: Request, res: Response): Pr
         },
       };
       if (advanced) {
-        if (rawModel.includes('4-hydrogen')) {
+        cfg.mediaResolution = MediaResolution.MEDIA_RESOLUTION_HIGH;
+        if (rawModel.includes('4-hydrogen') || (rawModel.includes('3.5-flash') && !rawModel.includes('lite'))) {
+          cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.MEDIUM };
+        } else if (
+          rawModel.includes('flash-lite') ||
+          rawModel.includes('3.1-flash') ||
+          rawModel.includes('3-flash') ||
+          rawModel.includes('3.8-flash') ||
+          rawModel.includes('3.7-flash')
+        ) {
           cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-          cfg.mediaResolution = MediaResolution.MEDIA_RESOLUTION_HIGH;
-        } else if (rawModel.includes('3.5-flash') || rawModel.includes('3.1-flash')) {
-          if (rawModel.includes('lite')) {
-            cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-            cfg.mediaResolution = MediaResolution.MEDIA_RESOLUTION_HIGH;
-          } else {
-            cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-            cfg.mediaResolution = MediaResolution.MEDIA_RESOLUTION_HIGH;
-          }
-        } else if (rawModel.includes('3-flash') || rawModel.includes('3.8-flash')) {
-          cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-          cfg.mediaResolution = MediaResolution.MEDIA_RESOLUTION_MEDIUM;
-        } else if (rawModel.includes('2.5')) {
-          cfg.mediaResolution = MediaResolution.MEDIA_RESOLUTION_HIGH;
         }
       }
       return cfg;
     };
 
-    const modelTimeoutMs = rawModel.includes('3.8-flash') ? 26000 : 55000;
+    const modelTimeoutMs = rawModel.includes('3.8-flash') || rawModel.includes('3.7-flash') ? 28000 : 55000;
     const timeoutPromise = new Promise((_, reject) =>
       setTimeout(
         () => reject(new Error(`Tempo limite (${Math.round(modelTimeoutMs / 1000)}s) no modelo ${rawModel}`)),
@@ -1386,8 +1390,16 @@ app.post('/api/ai/gemini/generate-part', async (req: Request, res: Response): Pr
       throw new Error(`Modelo ${rawModel} retornou resposta vazia.`);
     }
     const parsedData = extractJsonObjectSafe(rawResponseText);
-    if (!parsedData || typeof parsedData !== 'object' || !Array.isArray(parsedData.missionsDetected)) {
-      throw new Error(`Modelo ${rawModel} retornou JSON incompleto sem lista de missões.`);
+    const extractedList = extractRawMissionsArray(parsedData);
+    if (!parsedData || typeof parsedData !== 'object') {
+      throw new Error(`Modelo ${rawModel} retornou JSON inválido.`);
+    }
+    if (!Array.isArray(parsedData.missionsDetected)) {
+      if (extractedList.length > 0 || Array.isArray(parsedData.missions) || Array.isArray(parsedData.detectedMissions)) {
+        parsedData.missionsDetected = extractedList;
+      } else {
+        throw new Error(`Modelo ${rawModel} retornou JSON incompleto sem lista de missões.`);
+      }
     }
 
     res.json({
@@ -1728,6 +1740,59 @@ async function extractSegmentFramesBatchFfmpeg(
   const frameCount = Math.max(2, Math.min(targetFrames, Math.ceil(span / 1.5) + 1));
   const step = frameCount > 1 ? span / (frameCount - 1) : 0;
 
+  // Fast 1-process FFmpeg extraction using pre-input seek (-ss before -i)
+  const resolvedUploadDir = path.resolve(uploadDir);
+  const framesDir = path.resolve(
+    resolvedUploadDir,
+    `ff_frames_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`
+  );
+  if (framesDir.startsWith(resolvedUploadDir + path.sep)) {
+    fs.mkdirSync(framesDir, { recursive: true });
+    try {
+      const fps = Math.max(0.15, Math.min(4, (frameCount - 0.1) / Math.max(0.8, span)));
+      const outPattern = path.join(framesDir, 'f_%02d.jpg');
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-ss',
+          clampedStart.toFixed(2),
+          '-i',
+          inputPath,
+          '-t',
+          (span + 0.4).toFixed(2),
+          '-vf',
+          `fps=${fps.toFixed(4)},scale='min(${widthPx},iw)':-2`,
+          '-frames:v',
+          String(frameCount),
+          '-q:v',
+          '5',
+          outPattern,
+        ],
+        { timeout: 25000 }
+      );
+      const files = (await fs.promises.readdir(framesDir)).filter((f) => f.endsWith('.jpg')).sort();
+      const extracted: Array<{ timestampSec: number; base64Data: string }> = [];
+      for (let i = 0; i < files.length; i++) {
+        const fPath = path.resolve(framesDir, files[i]);
+        if (!fPath.startsWith(framesDir + path.sep)) continue;
+        const buf = await fs.promises.readFile(fPath);
+        if (buf.length > 800) {
+          const approxTs = Math.min(safeDur - 0.1, clampedStart + i * step);
+          extracted.push({ timestampSec: approxTs, base64Data: buf.toString('base64') });
+        }
+      }
+      if (extracted.length >= 2) {
+        return extracted;
+      }
+    } catch (err: any) {
+      console.warn('[FrancoDroid FFmpeg 1-Pass Frames] Aviso:', err?.message);
+    } finally {
+      fs.promises.rm(framesDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  // Fallback per-timestamp seek for edge containers
   const timestamps: number[] = [];
   for (let i = 0; i < frameCount; i++) {
     timestamps.push(Math.min(Math.max(0, safeDur - 0.2), clampedStart + i * step));
@@ -1738,64 +1803,9 @@ async function extractSegmentFramesBatchFfmpeg(
     return b64 ? { timestampSec: ts, base64Data: b64 } : null;
   });
 
-  const validFast = fastResults.filter(
+  return fastResults.filter(
     (item): item is { timestampSec: number; base64Data: string } => Boolean(item)
   );
-  if (validFast.length >= 2) {
-    return validFast;
-  }
-
-  // Fallback sequential fps decode (handles broken/missing keyframe indices in weird containers)
-  const resolvedUploadDir = path.resolve(uploadDir);
-  const framesDir = path.resolve(
-    resolvedUploadDir,
-    `ff_frames_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`
-  );
-  if (!framesDir.startsWith(resolvedUploadDir + path.sep)) {
-    return validFast;
-  }
-  fs.mkdirSync(framesDir, { recursive: true });
-  try {
-    const fps = Math.max(0.15, Math.min(4, frameCount / Math.max(1, span)));
-    const outPattern = path.join(framesDir, 'f_%02d.jpg');
-    await execFileAsync(
-      'ffmpeg',
-      [
-        '-y',
-        '-i',
-        inputPath,
-        '-ss',
-        clampedStart.toFixed(2),
-        '-t',
-        span.toFixed(2),
-        '-vf',
-        `fps=${fps.toFixed(4)},scale='min(${widthPx},iw)':-2`,
-        '-frames:v',
-        String(frameCount),
-        '-q:v',
-        '5',
-        outPattern,
-      ],
-      { timeout: 35000 }
-    );
-    const files = (await fs.promises.readdir(framesDir)).filter((f) => f.endsWith('.jpg')).sort();
-    const extracted: Array<{ timestampSec: number; base64Data: string }> = [];
-    for (let i = 0; i < files.length; i++) {
-      const fPath = path.resolve(framesDir, files[i]);
-      if (!fPath.startsWith(framesDir + path.sep)) continue;
-      const buf = await fs.promises.readFile(fPath);
-      if (buf.length > 800) {
-        const approxTs = Math.min(safeDur - 0.1, clampedStart + i * step);
-        extracted.push({ timestampSec: approxTs, base64Data: buf.toString('base64') });
-      }
-    }
-    return extracted.length > 0 ? extracted : validFast;
-  } catch (err: any) {
-    console.warn('[FrancoDroid FFmpeg Fallback Batch] Erro:', err?.message);
-    return validFast;
-  } finally {
-    fs.promises.rm(framesDir, { recursive: true, force: true }).catch(() => {});
-  }
 }
 
 function buildReferenceImagesFromStored(
@@ -1842,18 +1852,7 @@ async function waitForGeminiFileActive(ai: GoogleGenAI, fileName: string, timeou
 // ==================== STRICT OUTPUT SANITIZER ====================
 
 function normalizeServerMissionCode(raw: unknown): string {
-  const txt = String(raw || '').trim().toUpperCase();
-  const match = txt.match(/(?:^|\b)(?:M|MISS[AÃ]O|MISSION)\s*0?(\d{1,2})\b/);
-  if (match?.[1]) {
-    const num = Number(match[1]);
-    if (num >= 1 && num <= 15) return `M${String(num).padStart(2, '0')}`;
-  }
-  const bare = txt.match(/^\s*0?(\d{1,2})\s*$/);
-  if (bare?.[1]) {
-    const num = Number(bare[1]);
-    if (num >= 1 && num <= 15) return `M${String(num).padStart(2, '0')}`;
-  }
-  return txt;
+  return normalizeMissionCode(raw);
 }
 
 function sanitizeAnalysisOutput(
@@ -1864,7 +1863,7 @@ function sanitizeAnalysisOutput(
   informedCodes: string[]
 ) {
   const missionMap = new Map(allowedMissions.map((m) => [m.code.toUpperCase(), m]));
-  const rawList = Array.isArray(rawParsed?.missionsDetected) ? rawParsed.missionsDetected : [];
+  const rawList = extractRawMissionsArray(rawParsed);
 
   const deduped = new Map<string, any>();
 
@@ -1873,8 +1872,8 @@ function sanitizeAnalysisOutput(
     if (!missionMap.has(code)) continue;
 
     const rawStatus = String(item?.status || '').toLowerCase();
-    const rawScore = Number(item?.estimatedScore) || 0;
-    if (rawStatus === 'not_attempted' && informedCodes.length === 0) {
+    const rawScore = parseScoreNumber(item?.estimatedScore);
+    if (rawStatus === 'not_attempted' && rawScore <= 0 && informedCodes.length === 0) {
       continue;
     }
 
@@ -1891,10 +1890,7 @@ function sanitizeAnalysisOutput(
       );
     }
 
-    const confidence = Math.max(
-      0,
-      Math.min(100, Math.round(Number(item?.confidence) || (hasGabarito ? 75 : 55)))
-    );
+    const confidence = normalizeConfidencePercent(item?.confidence, hasGabarito ? 75 : 55);
 
     let status: 'completed' | 'partial' | 'failed' | 'not_attempted' = 'failed';
     if (clampedScore <= 0) {
@@ -1933,17 +1929,14 @@ function sanitizeAnalysisOutput(
 
   const totalTimeSeconds = Math.max(
     0,
-    Math.min(300, Math.round(Number(rawParsed?.totalTimeSeconds) || 0))
+    Math.min(300, Math.round(parseScoreNumber(rawParsed?.totalTimeSeconds)))
   );
 
   return {
     estimatedTotalScore: computedTotalScore,
     totalTimeFormatted: String(rawParsed?.totalTimeFormatted || '00:00'),
     totalTimeSeconds,
-    overallConfidence: Math.max(
-      0,
-      Math.min(100, Math.round(Number(rawParsed?.overallConfidence) || (hasGabarito ? 78 : 58)))
-    ),
+    overallConfidence: normalizeConfidencePercent(rawParsed?.overallConfidence, hasGabarito ? 78 : 58),
     summary: String(rawParsed?.summary || 'Análise concluída.'),
     trajectoryNotes: String(rawParsed?.trajectoryNotes || ''),
     mechanismNotes: String(rawParsed?.mechanismNotes || ''),
@@ -3360,7 +3353,7 @@ app.post('/api/video/prepare-analysis', handleMediaUpload, async (req: Request, 
       if (!mp4Path.startsWith(sessionDir! + path.sep)) {
         throw new Error('Caminho de segmento inválido.');
       }
-      const targetFps = clipSpan <= 16 ? 4 : 3;
+      const targetFps = clipSpan <= 14 ? 5 : 4;
 
       let mp4SizeBytes = 0;
       try {
@@ -3381,7 +3374,7 @@ app.post('/api/video/prepare-analysis', handleMediaUpload, async (req: Request, 
             '-preset',
             'ultrafast',
             '-crf',
-            '25',
+            '24',
             '-pix_fmt',
             'yuv420p',
             '-an',
@@ -3389,7 +3382,7 @@ app.post('/api/video/prepare-analysis', handleMediaUpload, async (req: Request, 
             '+faststart',
             mp4Path,
           ],
-          { timeout: 45000 }
+          { timeout: 50000 }
         );
         const st = await fs.promises.stat(mp4Path).catch(() => null);
         mp4SizeBytes = st && st.size > 1000 ? st.size : 0;
@@ -3398,8 +3391,8 @@ app.post('/api/video/prepare-analysis', handleMediaUpload, async (req: Request, 
         mp4SizeBytes = 0;
       }
 
-      // Extract 5 crisp 960px individual keyframes (used as start/end anchors for Gemini AND crisp fallback for Groq/OpenRouter)
-      const keyframes = await extractSegmentFramesBatchFfmpeg(inputPath!, seg, totalDurationSec, 5, 960);
+      // Extract 6 crisp 960px chronological keyframes in 1 pass (kept on server for analyze-prepared-segment & on-demand fallback)
+      const keyframes = await extractSegmentFramesBatchFfmpeg(inputPath!, seg, totalDurationSec, 6, 960);
 
       return {
         index: seg.index,
@@ -3443,7 +3436,9 @@ app.post('/api/video/prepare-analysis', handleMediaUpload, async (req: Request, 
         endSec: s.endSec,
         hasVideoClip: s.mp4SizeBytes > 0,
         mp4SizeBytes: s.mp4SizeBytes,
-        keyframes: s.keyframes,
+        keyframeCount: s.keyframes.length,
+        // Omit full-res JPEGs when MP4 is ready to keep response <10 KB; fallback fetches /api/video/prepared-frames on demand
+        keyframes: s.mp4SizeBytes > 0 ? [] : s.keyframes,
       })),
     });
   } catch (err: any) {
@@ -3459,6 +3454,22 @@ app.post('/api/video/prepare-analysis', handleMediaUpload, async (req: Request, 
       fs.promises.unlink(inputPath).catch(() => {});
     }
   }
+});
+
+app.get('/api/video/prepared-frames/:sessionId/:segmentIndex', (req: Request, res: Response): void => {
+  const sessionId = String(req.params.sessionId || '').trim();
+  const segmentIndex = Number(req.params.segmentIndex);
+  const session = preparedVideoSessions.get(sessionId);
+  const seg = session?.segments.find((s) => s.index === segmentIndex);
+  if (!session || !seg) {
+    res.status(404).json({ error: 'Quadros da sessão expirados ou não encontrados.' });
+    return;
+  }
+  res.json({
+    sessionId,
+    segmentIndex,
+    keyframes: seg.keyframes,
+  });
 });
 
 app.post('/api/ai/gemini/analyze-prepared-segment', async (req: Request, res: Response): Promise<void> => {
@@ -3508,28 +3519,8 @@ app.post('/api/ai/gemini/analyze-prepared-segment', async (req: Request, res: Re
     const isGemma = rawModel.startsWith('gemma-');
     const resolvedUploadDir = path.resolve(uploadDir);
 
-    const partsToSend: any[] = [];
-
-    // Optional reference / training extras (clean individual crisp photos + rules)
-    for (const part of rawExtraParts) {
-      if (part && typeof part.text === 'string') {
-        partsToSend.push({ text: part.text.slice(0, 12000) });
-      } else if (
-        part &&
-        part.inlineData &&
-        typeof part.inlineData.mimeType === 'string' &&
-        typeof part.inlineData.data === 'string'
-      ) {
-        const mime = part.inlineData.mimeType.trim().toLowerCase();
-        if (mime.startsWith('image/')) {
-          partsToSend.push({ inlineData: { mimeType: mime, data: part.inlineData.data } });
-        }
-      }
-    }
-
-    // Attach crisp Start & End reference frames + REAL video/mp4 clip (non-Gemma) OR crisp individual keyframes (Gemma)
-    const firstKf = seg.keyframes[0];
-    const lastKf = seg.keyframes[seg.keyframes.length - 1];
+    let cachedInlineVideoBase64: string | null = null;
+    let uploadedVideoUri: { uri: string; mimeType: string } | null = null;
 
     if (!isGemma && seg.mp4Path && fs.existsSync(seg.mp4Path)) {
       const resolvedMp4 = path.resolve(seg.mp4Path);
@@ -3537,26 +3528,9 @@ app.post('/api/ai/gemini/analyze-prepared-segment', async (req: Request, res: Re
         res.status(403).json({ error: 'Caminho de vídeo inválido.', code: 403 });
         return;
       }
-
-      if (firstKf?.base64Data) {
-        partsToSend.push({
-          text: `QUADRO INICIAL DO TRECHO (${formatSecShort(firstKf.timestampSec)}):`,
-        });
-        partsToSend.push({ inlineData: { mimeType: 'image/jpeg', data: firstKf.base64Data } });
-      }
-
-      partsToSend.push({
-        text: `VÍDEO REAL DO TRECHO (${formatSecShort(seg.startSec)}–${formatSecShort(seg.endSec)}): assista do início ao fim observando cada movimento do robô e cada modelo LEGO alterado no tapete:`,
-      });
-
       if (seg.mp4SizeBytes <= 9.5 * 1024 * 1024) {
         const videoBuf = await fs.promises.readFile(resolvedMp4);
-        partsToSend.push({
-          inlineData: {
-            mimeType: 'video/mp4',
-            data: videoBuf.toString('base64'),
-          },
-        });
+        cachedInlineVideoBase64 = videoBuf.toString('base64');
       } else {
         const remoteFile = await aiClient.files.upload({
           file: resolvedMp4,
@@ -3570,41 +3544,90 @@ app.post('/api/ai/gemini/analyze-prepared-segment', async (req: Request, res: Re
         }
         remoteFilesToDelete.push(remoteFile.name);
         const activeFile = await waitForGeminiFileActive(aiClient, remoteFile.name, 65000);
-        partsToSend.push({
-          fileData: {
-            fileUri: activeFile.uri,
-            mimeType: activeFile.mimeType || 'video/mp4',
-          },
-        });
+        if (!activeFile.uri) {
+          throw new Error('Falha ao obter URI do trecho MP4 na API Gemini.');
+        }
+        uploadedVideoUri = {
+          uri: activeFile.uri,
+          mimeType: activeFile.mimeType || 'video/mp4',
+        };
       }
-
-      if (lastKf?.base64Data && lastKf !== firstKf) {
-        partsToSend.push({
-          text: `QUADRO FINAL DO TRECHO (${formatSecShort(lastKf.timestampSec)}): inspecione o estado final exato das peças e se há equipamento tocando:`,
-        });
-        partsToSend.push({ inlineData: { mimeType: 'image/jpeg', data: lastKf.base64Data } });
-      }
-    } else {
-      // Gemma or keyframe fallback: attach ALL crisp 960px individual frames chronologically
-      seg.keyframes.forEach((kf, kIdx) => {
-        partsToSend.push({
-          text: `QUADRO ${kIdx + 1}/${seg.keyframes.length} (${formatSecShort(kf.timestampSec)}):`,
-        });
-        partsToSend.push({ inlineData: { mimeType: 'image/jpeg', data: kf.base64Data } });
-      });
     }
 
-    partsToSend.push({ text: promptText });
+    const clipSpan = Math.max(1.2, seg.endSec - seg.startSec);
+    const desiredVideoFps = clipSpan <= 14 ? 4 : 3;
+
+    // Build parts placing the ACTUAL ROUND VIDEO + ALL 6 CRISP KEYFRAMES FIRST, before reference Gabarito photos
+    const buildPartsForCall = (includeVideoMeta: boolean): any[] => {
+      const parts: any[] = [];
+
+      if (cachedInlineVideoBase64 || uploadedVideoUri) {
+        parts.push({
+          text: `VÍDEO REAL DO ROUND (${formatSecShort(seg.startSec)}–${formatSecShort(seg.endSec)}): observe o deslocamento completo do robô e TODAS as mudanças no tapete e modelos LEGO entre o início e o fim:`,
+        });
+        const videoPart: any = cachedInlineVideoBase64
+          ? { inlineData: { mimeType: 'video/mp4', data: cachedInlineVideoBase64 } }
+          : { fileData: { fileUri: uploadedVideoUri!.uri, mimeType: uploadedVideoUri!.mimeType } };
+        if (includeVideoMeta) {
+          videoPart.videoMetadata = { fps: desiredVideoFps };
+        }
+        parts.push(videoPart);
+      }
+
+      // Attach ALL extracted 960px chronological keyframes (so no mid-clip action or state change is ever missed!)
+      seg.keyframes.forEach((kf, kIdx) => {
+        const role =
+          kIdx === 0
+            ? 'INÍCIO'
+            : kIdx === seg.keyframes.length - 1
+            ? 'FIM DO TRECHO'
+            : `MEIO ${kIdx}/${seg.keyframes.length - 2}`;
+        parts.push({
+          text: `QUADRO HD ${kIdx + 1}/${seg.keyframes.length} — ${role} (${formatSecShort(kf.timestampSec)}):`,
+        });
+        parts.push({ inlineData: { mimeType: 'image/jpeg', data: kf.base64Data } });
+      });
+
+      if (rawExtraParts.length > 0) {
+        parts.push({
+          text: 'MATERIAL DE APOIO / GABARITO DE REFERÊNCIA (EXEMPLOS ESTÁTICOS DE OUTRO MOMENTO — NÃO CONFUNDIR COM O VÍDEO ACIMA):',
+        });
+        for (const part of rawExtraParts) {
+          if (part && typeof part.text === 'string') {
+            parts.push({ text: part.text.slice(0, 12000) });
+          } else if (
+            part &&
+            part.inlineData &&
+            typeof part.inlineData.mimeType === 'string' &&
+            typeof part.inlineData.data === 'string'
+          ) {
+            const mime = part.inlineData.mimeType.trim().toLowerCase();
+            if (mime.startsWith('image/')) {
+              parts.push({ inlineData: { mimeType: mime, data: part.inlineData.data } });
+            }
+          }
+        }
+      }
+
+      parts.push({ text: promptText });
+      return parts;
+    };
 
     const modeClause = isExecutionMode
-      ? 'MODO EXECUÇÃO DO ROBÔ: observe primeiro cada ação do robô no vídeo em "robotActionsObserved" e pontue EXCLUSIVAMENTE as missões onde o robô ou seus anexos tocaram, moveram, acionaram ou alteraram peças no tapete. NÃO inclua missões intocadas (como M10 parada sem contato).'
-      : 'MODO ROUND COMPLETO (TAPETE INTEIRO): observe primeiro as ações em "robotActionsObserved", faça em "matZonesAudit" uma varredura das 4 regiões do tapete (Oeste/Esquerda, Centro/Árvore, Leste/Direita e Bases Mina/Cidade/Fazenda) e pontue TODAS as missões visíveis entre M01 e M15 (incluindo M10 se a aranha e o caracol estiverem intactos na posição inicial).';
+      ? 'MODO EXECUÇÃO DO ROBÔ: compare INÍCIO vs MEIO vs FIM nos quadros HD e no vídeo. Pontue TODAS as missões que o robô ou seus anexos tocaram, moveram, acionaram ou alteraram — inclusive quando o chassi do robô encobriu a alavanca durante a passagem, bastando ver o robô passar pela região E/OU a peça mudar de estado! Mãos na Zona de Lançamento (Launch) são normais entre saídas e não anulam missões fora da base. NÃO inclua M10 se o robô não tocou nela.'
+      : 'MODO ROUND COMPLETO (TAPETE INTEIRO): faça uma auditoria visual das 4 regiões do tapete (Oeste/Esquerda M01-M04, Centro/Árvore M05-M10, Leste M11-M12 e Bases M13-M15) comparando os quadros até o estado final e pontue TODAS as missões pontuáveis visíveis entre M01 e M15 (incluindo M10 se a aranha/caramujo estiverem intactos na posição inicial).';
 
     const buildConfig = (advanced: boolean) => {
       if (isGemma) return { temperature: 0.1 };
       const cfg: any = {
         temperature: 0.1,
-        systemInstruction: `Você é o Árbitro Chefe oficial da FIRST LEGO League (Temporada BIOGLOW), assistindo ao VÍDEO REAL do round + quadros âncora de início e fim. ${modeClause} NUNCA retorne 0 pontos nem lista vazia em silêncio se o robô executou ações ou houver missões pontuáveis visíveis dentro de [${allowedCodesList.join(', ')}]. Primeiro narre objetivamente o que o robô e o tapete mostraram em "robotActionsObserved" e "matZonesAudit", depois liste TODAS as missões correspondentes em "missionsDetected". Use "needsVerification": true apenas para detalhes ambíguos (ex.: contato limite com o tapete ou base oculta), explicando em "verificationQuestion". Retorne estritamente JSON válido.`,
+        systemInstruction: `Você é o Árbitro Chefe oficial da FIRST LEGO League (Temporada BIOGLOW), analisando o VÍDEO REAL em alta taxa de quadros + 6 quadros HD cronológicos do mesmo trecho. ${modeClause}
+REGRAS ANTI-ERRO CRÍTICAS:
+1. Em FLL, o chassi do robô quase sempre tapa o mecanismo durante o impacto. NUNCA devolva 0 pontos alegando "sem evidência visual de empurrar/puxar" se o robô mudou de posição na mesa ou passou perto da missão e as peças mudaram de estado em relação à posição inicial!
+2. Compare sempre QUADRO 1 vs QUADROS DO MEIO vs QUADRO FINAL (mudança de posição de peças, peças derrubadas/levantadas/soltas/movidas para base).
+3. Se o robô se deslocou de uma zona a outra entre os quadros, descreva o trajeto real em "robotActionsObserved" e verifique cada missão dessa rota.
+4. Se estiver em dúvida se a missão foi feita neste trecho ou já estava pontuada, ou se há contato no limite do tapete, pontue o estado visual observado e defina "needsVerification": true com "verificationQuestion" clara em vez de zerar silenciosamente.
+Códigos válidos: [${allowedCodesList.join(', ')}]. Retorne estritamente JSON válido.`,
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -3612,13 +3635,13 @@ app.post('/api/ai/gemini/analyze-prepared-segment', async (req: Request, res: Re
             robotActionsObserved: {
               type: Type.ARRAY,
               description:
-                'Lista cronológica do que o robô fez e quais modelos/missões mudaram durante o clipe.',
+                'Cronologia detalhada do trajeto do robô (de onde saiu, por quais regiões/missões passou) e quais modelos mudaram do início ao fim.',
               items: { type: Type.STRING },
             },
             matZonesAudit: {
               type: Type.STRING,
               description:
-                'Auditoria visual curta das regiões visíveis do tapete (Oeste, Centro/Árvore, Leste, Bases M13/M14/M15).',
+                'Auditoria antes vs depois das regiões visíveis (Oeste M01-M04, Centro/Árvore M05-M10, Leste M11-M12, Bases M13-M15).',
             },
             estimatedTotalScore: { type: Type.NUMBER },
             totalTimeFormatted: { type: Type.STRING },
@@ -3650,23 +3673,23 @@ app.post('/api/ai/gemini/analyze-prepared-segment', async (req: Request, res: Re
         },
       };
       if (advanced) {
-        if (rawModel.includes('4-hydrogen')) {
+        cfg.mediaResolution = MediaResolution.MEDIA_RESOLUTION_HIGH;
+        if (rawModel.includes('4-hydrogen') || (rawModel.includes('3.5-flash') && !rawModel.includes('lite'))) {
+          cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.MEDIUM };
+        } else if (
+          rawModel.includes('flash-lite') ||
+          rawModel.includes('3.1-flash') ||
+          rawModel.includes('3-flash') ||
+          rawModel.includes('3.8-flash') ||
+          rawModel.includes('3.7-flash')
+        ) {
           cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-          cfg.mediaResolution = MediaResolution.MEDIA_RESOLUTION_HIGH;
-        } else if (rawModel.includes('3.5-flash') || rawModel.includes('3.1-flash')) {
-          cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-          cfg.mediaResolution = MediaResolution.MEDIA_RESOLUTION_MEDIUM;
-        } else if (rawModel.includes('3-flash') || rawModel.includes('3.8-flash')) {
-          cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-          cfg.mediaResolution = MediaResolution.MEDIA_RESOLUTION_MEDIUM;
-        } else if (rawModel.includes('2.5')) {
-          cfg.mediaResolution = MediaResolution.MEDIA_RESOLUTION_HIGH;
         }
       }
       return cfg;
     };
 
-    const timeoutMs = rawModel.includes('3.8-flash') ? 32000 : 62000;
+    const timeoutMs = rawModel.includes('3.8-flash') || rawModel.includes('3.7-flash') ? 45000 : 80000;
     const timeoutPromise = new Promise((_, reject) =>
       setTimeout(() => reject(new Error(`Tempo limite (${Math.round(timeoutMs / 1000)}s) no modelo ${rawModel}`)), timeoutMs)
     );
@@ -3676,24 +3699,26 @@ app.post('/api/ai/gemini/analyze-prepared-segment', async (req: Request, res: Re
       response = await Promise.race([
         aiClient.models.generateContent({
           model: rawModel,
-          contents: { parts: partsToSend },
+          contents: { parts: buildPartsForCall(!isGemma) },
           config: buildConfig(true),
         }),
         timeoutPromise,
       ]);
     } catch (firstErr: any) {
-      const msg = String(firstErr?.message || '');
+      const msg = String(firstErr?.message || '').toLowerCase();
       if (
         !isGemma &&
-        (msg.includes('INVALID_ARGUMENT') ||
+        (msg.includes('invalid_argument') ||
           msg.includes('400') ||
-          msg.toLowerCase().includes('thinking') ||
-          msg.toLowerCase().includes('mediaresolution'))
+          msg.includes('thinking') ||
+          msg.includes('mediaresolution') ||
+          msg.includes('videometadata') ||
+          msg.includes('fps'))
       ) {
         response = await Promise.race([
           aiClient.models.generateContent({
             model: rawModel,
-            contents: { parts: partsToSend },
+            contents: { parts: buildPartsForCall(false) },
             config: buildConfig(false),
           }),
           timeoutPromise,
@@ -3708,8 +3733,16 @@ app.post('/api/ai/gemini/analyze-prepared-segment', async (req: Request, res: Re
       throw new Error(`Modelo ${rawModel} retornou resposta vazia.`);
     }
     const parsedData = extractJsonObjectSafe(rawResponseText);
-    if (!parsedData || typeof parsedData !== 'object' || !Array.isArray(parsedData.missionsDetected)) {
-      throw new Error(`Modelo ${rawModel} retornou JSON incompleto sem lista de missões.`);
+    const extractedList = extractRawMissionsArray(parsedData);
+    if (!parsedData || typeof parsedData !== 'object') {
+      throw new Error(`Modelo ${rawModel} retornou JSON inválido.`);
+    }
+    if (!Array.isArray(parsedData.missionsDetected)) {
+      if (extractedList.length > 0 || Array.isArray(parsedData.missions) || Array.isArray(parsedData.detectedMissions)) {
+        parsedData.missionsDetected = extractedList;
+      } else {
+        throw new Error(`Modelo ${rawModel} retornou JSON incompleto sem lista de missões.`);
+      }
     }
 
     res.json({

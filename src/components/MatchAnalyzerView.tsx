@@ -101,6 +101,7 @@ interface AnalysisResultData {
   modelUsed?: string;
   modelsUsedHistory?: string[];
   usedGabarito?: boolean;
+  usedRealVideo?: boolean;
   trainingRulesApplied?: number;
   partsAnalyzed?: number;
   totalExpectedParts?: number;
@@ -469,7 +470,7 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
     }
   };
 
-  const runAnalysis = async (forceResetCheckpoint = false) => {
+  const runAnalysis = async (forceResetCheckpoint = false, forceAlternativeRoute = false) => {
     if (!mediaFile && photoFiles.length === 0) {
       onShowToast('Envie um vídeo ou fotos do tapete primeiro.', 'error');
       return;
@@ -506,6 +507,7 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
         rulebook: rulebookKnowledge,
         dockConfig,
         resetCheckpoint: forceResetCheckpoint,
+        forceAlternativeRoute,
         signal: ctrl.signal,
         onProgress: (pct, msg, tel) => {
           setAnalysisPercent(pct);
@@ -1342,7 +1344,9 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
               </div>
               {result && (
                 <p className="text-[11px] font-mono text-slate-400 mt-1">
-                  Confiança {result.overallConfidence}% · {result.modelUsed || 'IA BIOGLOW'}
+                  Confiança {result.overallConfidence}%
+                  {isVideo ? ` · ${result.usedRealVideo ? 'Vídeo MP4 real' : 'Quadros HD'}` : ''}
+                  {` · ${result.modelUsed || 'IA BIOGLOW'}`}
                 </p>
               )}
             </div>
@@ -1418,11 +1422,36 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
 
               {/* Detected Missions Hairline List */}
               {editableMissions.length === 0 ? (
-                <div className="py-5 px-4 fd-surface-inset rounded-lg text-xs text-slate-400 text-center space-y-1">
-                  <p className="font-medium text-slate-200">Nenhuma missão pontuada detectada.</p>
-                  <p>
-                    Você pode adicionar missões manualmente abaixo e salvar o aprendizado para melhorar a IA neste ângulo de câmera.
-                  </p>
+                <div className="py-5 px-4 fd-surface-inset rounded-lg text-xs text-slate-400 text-center space-y-3">
+                  <div className="space-y-1">
+                    <p className="font-medium text-slate-200">Nenhuma missão pontuada detectada.</p>
+                    <p>
+                      Tente reanalisar com outro modelo ou adicionar as missões manualmente abaixo para ensinar a IA neste ângulo.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isAnalyzing}
+                      onClick={() => {
+                        if (mediaFile) clearVideoAnalysisCheckpoint(mediaFile);
+                        void runAnalysis(true, true);
+                      }}
+                      className="px-3.5 py-1.5 rounded-md bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 font-semibold text-xs"
+                    >
+                      Reanalisar com Outro Modelo
+                    </button>
+                    {normalizedMode === 'execution' && (
+                      <button
+                        type="button"
+                        disabled={isAnalyzing}
+                        onClick={() => setCaptureMode('full_round')}
+                        className="px-3 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium"
+                      >
+                        Trocar para Round Completo
+                      </button>
+                    )}
+                  </div>
                 </div>
               ) : (
                 <div className="divide-y divide-slate-800/80 border-y border-slate-800/80">
@@ -1434,13 +1463,18 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
                       <div key={item.missionCode} className="py-3 space-y-2">
                         <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0 space-y-0.5">
-                            <div className="flex items-center gap-2 text-xs">
+                            <div className="flex items-center gap-2 text-xs flex-wrap">
                               <span className="font-mono font-bold text-cyan-300">
                                 {item.missionCode}
                               </span>
                               <span className="font-semibold text-white truncate">
                                 {meta?.name || item.missionCode}
                               </span>
+                              {item.status === 'failed' && item.estimatedScore === 0 && (
+                                <span className="font-mono text-[10px] text-amber-300">
+                                  · Tentada (0 pts)
+                                </span>
+                              )}
                               {item.timestampEstimate && (
                                 <>
                                   <span className="text-slate-600">·</span>

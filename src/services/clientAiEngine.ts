@@ -14,10 +14,14 @@ import {
   CaptureAnalysisMode,
   computeVideoSegments,
   detectAiProviderFromKey,
+  extractRawMissionsArray,
   formatTimeMMSS,
+  hasObservedMatActivityOrChanges,
   mergeSegmentAnalyses,
   normalizeCaptureMode,
+  normalizeConfidencePercent,
   normalizeMissionCode,
+  parseScoreNumber,
   providerDisplayName,
   RouteCandidate,
   SanitizedMissionDetection,
@@ -187,8 +191,8 @@ const DEFAULT_GEMINI_FALLBACK = [
   'gemini-3.5-flash',
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
-  'gemini-2.5-flash',
-  'gemma-3-27b-it',
+  'gemini-3.8-flash',
+  'gemma-4-31b-it',
 ];
 
 function extractErrorText(err: unknown): string {
@@ -1432,10 +1436,11 @@ function sanitizeSegmentOutput(
   trainingRulesApplied: number,
   informedCodes: string[],
   dockConfig: MatDockConfig = DEFAULT_MAT_DOCK_CONFIG,
-  captureMode: 'full_round' | 'execution' = 'full_round'
+  captureMode: 'full_round' | 'execution' = 'full_round',
+  usedVideoClip = false
 ): SanitizedSegmentAnalysis {
   const missionMap = new Map(allowedMissions.map((m) => [m.code.toUpperCase(), m]));
-  const rawList = Array.isArray(rawParsed?.missionsDetected) ? rawParsed.missionsDetected : [];
+  const rawList = extractRawMissionsArray(rawParsed);
   const deduped = new Map<string, SanitizedMissionDetection>();
 
   for (const item of rawList) {
@@ -1443,8 +1448,8 @@ function sanitizeSegmentOutput(
     if (!missionMap.has(code)) continue;
 
     const rawStatus = String(item?.status || '').toLowerCase();
-    const rawScore = Number(item?.estimatedScore) || 0;
-    if (rawStatus === 'not_attempted' && informedCodes.length === 0) continue;
+    const rawScore = parseScoreNumber(item?.estimatedScore);
+    if (rawStatus === 'not_attempted' && rawScore <= 0 && informedCodes.length === 0) continue;
 
     const meta = missionMap.get(code)!;
     let clampedScore = Math.max(0, Math.min(meta.maxScore || 40, Math.round(rawScore)));
@@ -1476,7 +1481,7 @@ function sanitizeSegmentOutput(
       );
     }
 
-    const confidence = Math.max(0, Math.min(100, Math.round(Number(item?.confidence) || (hasGabarito ? 78 : 60))));
+    const confidence = normalizeConfidencePercent(item?.confidence, hasGabarito ? 78 : 60);
 
     let status: 'completed' | 'partial' | 'failed' | 'not_attempted' = 'failed';
     if (clampedScore <= 0) {
@@ -1507,7 +1512,7 @@ function sanitizeSegmentOutput(
 
   const sanitizedMissions = Array.from(deduped.values()).sort((a, b) => a.missionCode.localeCompare(b.missionCode));
   const computedTotalScore = sanitizedMissions.reduce((sum, m) => sum + (Number(m.estimatedScore) || 0), 0);
-  const totalTimeSeconds = Math.max(0, Math.min(300, Math.round(Number(rawParsed?.totalTimeSeconds) || 0)));
+  const totalTimeSeconds = Math.max(0, Math.min(300, Math.round(parseScoreNumber(rawParsed?.totalTimeSeconds))));
 
   const robotActionsObserved = Array.isArray(rawParsed?.robotActionsObserved)
     ? rawParsed.robotActionsObserved.map((s: any) => String(s || '').trim()).filter(Boolean).slice(0, 12)
@@ -1520,12 +1525,13 @@ function sanitizeSegmentOutput(
     estimatedTotalScore: computedTotalScore,
     totalTimeFormatted: String(rawParsed?.totalTimeFormatted || '00:00'),
     totalTimeSeconds,
-    overallConfidence: Math.max(0, Math.min(100, Math.round(Number(rawParsed?.overallConfidence) || (hasGabarito ? 78 : 60)))),
+    overallConfidence: normalizeConfidencePercent(rawParsed?.overallConfidence, hasGabarito ? 78 : 60),
     summary: String(rawParsed?.summary || 'Análise concluída.'),
     trajectoryNotes: String(rawParsed?.trajectoryNotes || ''),
     mechanismNotes: String(rawParsed?.mechanismNotes || ''),
     missionsDetected: sanitizedMissions,
     usedGabarito: hasGabarito,
+    usedVideoClip: Boolean(usedVideoClip || rawParsed?.__usedVideoClip),
     trainingRulesApplied,
     gabaritoWarning: hasGabarito
       ? undefined
@@ -1537,7 +1543,7 @@ function sanitizeSegmentOutput(
 // Persistent Resumable Checkpoints (Survives Key Swaps & Reloads!)
 // ============================================================================
 
-const CHECKPOINT_STORAGE_KEY = 'francodroid_video_checkpoint_v3';
+const CHECKPOINT_STORAGE_KEY = 'francodroid_video_checkpoint_v5';
 
 interface PersistedSegmentResult {
   index: number;
@@ -1701,6 +1707,7 @@ export async function analyzeMediaClientSide(params: {
   dockConfig?: MatDockConfig;
   slotsOverride?: AiKeySlot[];
   resetCheckpoint?: boolean;
+  forceAlternativeRoute?: boolean;
   signal?: AbortSignal;
   onProgress: (percent: number, message: string, telemetry?: AnalysisTelemetry) => void;
 }) {
@@ -1712,6 +1719,7 @@ export async function analyzeMediaClientSide(params: {
     informedMissions,
     references,
     trainingExamples,
+    forceAlternativeRoute = false,
     signal,
     onProgress,
   } = params;
@@ -1747,7 +1755,7 @@ export async function analyzeMediaClientSide(params: {
       : BIOGLOW_OFFICIAL_MISSIONS;
   const allowedCodesList = activeMissions.map((m) => m.code.toUpperCase());
 
-  // Gabarito visual references: keep concise text list for all configured missions + up to 4 sharp individual reference photos (NEVER blurry mosaic grids!)
+  // Gabarito visual references: keep concise text list + attach max 2 focused photos only when relevant
   const refImagesByMission: Array<{ missionCode: string; tierLabel: string; points: number; base64: string }> = [];
   const extraRefImages: Array<{ missionCode: string; tierLabel: string; points: number; base64: string }> = [];
   for (const code of Object.keys(references).sort()) {
@@ -1776,8 +1784,9 @@ export async function analyzeMediaClientSide(params: {
 
   const allRefCandidates = [...refImagesByMission, ...extraRefImages];
   const hasGabarito = allRefCandidates.length > 0;
-  // Attach at most 4 individual crisp Gabarito photos (full list stays as clear text so nothing overflows tokens)
-  const crispRefImages = allRefCandidates.slice(0, cleanedInformed.length > 0 ? 4 : 3);
+  // In Execution mode without mission filter, skip unrelated close-up photos so VLMs stay focused on actual robot video
+  const shouldAttachRefPhotos = !isVideo || normalizedMode === 'full_round' || cleanedInformed.length > 0;
+  const crispRefImages = shouldAttachRefPhotos ? allRefCandidates.slice(0, 2) : [];
   const referenceParts: any[] = [];
   if (hasGabarito) {
     const refLabelsText = allRefCandidates
@@ -1829,12 +1838,13 @@ export async function analyzeMediaClientSide(params: {
 
   const modeInstruction =
     normalizedMode === 'execution'
-      ? `MODO EXECUÇÃO DO ROBÔ (SOMENTE O QUE O ROBÔ TOCOU OU MOVEU):
-1. Observe primeiro em "robotActionsObserved" cada movimento do robô/anexos do início ao fim da mídia.
-2. Pontue EXCLUSIVAMENTE as missões em que o robô ou seus anexos tocaram, moveram, acionaram, entregaram ou alteraram peças no tapete (se tentou e falhou, registre com status "failed" e 0 pts).
-3. NÃO marque M10 (Aranha/Caracol intactos) ou outros modelos intactos que o robô NÃO tocou.`
+      ? `MODO EXECUÇÃO DO ROBÔ (COMPARAR INÍCIO × MEIO × FIM — SOMENTE O QUE O ROBÔ TOCOU/MOVEU):
+1. Observe primeiro em "robotActionsObserved" todo o trajeto do robô/anexos entre os quadros e no vídeo (inclusive de qual zona saiu e por quais modelos passou).
+2. REGRA DE CHASSI & ZONA DE LANÇAMENTO: Mãos da equipe dentro da Zona de Lançamento (Launch) ajustando anexos ou trocando o robô são NORMAIS entre saídas; nunca anulam ações fora da base. Se o chassi do robô tapar a peça enquanto passa por uma missão e a peça aparecer movida/pontuada depois, PODE e DEVE pontuar!
+3. Pontue TODAS as missões em que o robô passou pela região e/ou peças saíram da posição inicial (se tentou e falhou, registre com status "failed" e 0 pts; se houver dúvida de timing/toque, pontue e marque needsVerification = true).
+4. NÃO marque M10 (Aranha/Caracol intactos) se o robô não tocou nela.`
       : `MODO ROUND COMPLETO (ANALISAR O TAPETE TODO — M01 A M15):
-1. Observe primeiro em "robotActionsObserved" tudo o que o robô fez (se houver vídeo em movimento).
+1. Observe primeiro em "robotActionsObserved" tudo o que o robô fez do início ao fim.
 2. Audite em "matZonesAudit" as 4 regiões do tapete (Oeste/Esquerda, Centro/Árvore, Leste/Direita e Bases Intercambiáveis M13/M14/M15).
 3. Liste em "missionsDetected" TODAS as missões visivelmente pontuadas no estado final da mesa (incluindo M10 — Aranha + Caracol = 20 pts se intactos no centro). NÃO pare nas primeiras 1 ou 2 missões e NÃO zere em silêncio!`;
 
@@ -1842,7 +1852,7 @@ export async function analyzeMediaClientSide(params: {
     cleanedInformed.length > 0
       ? `ESCOPO INFORMADO PELO OPERADOR: Avalie EXCLUSIVAMENTE [${cleanedInformed.join(', ')}].`
       : normalizedMode === 'execution'
-      ? `ESCOPO AUTOMÁTICO (EXECUÇÃO): detecte TODAS as missões tocadas ou movidas pelo robô entre M01 e M15.`
+      ? `ESCOPO AUTOMÁTICO (EXECUÇÃO): detecte TODAS as missões tocadas, movidas ou alteradas pelo robô entre M01 e M15.`
       : `ESCOPO AUTOMÁTICO (ROUND COMPLETO): detecte TODAS as missões pontuadas no tapete inteiro entre M01 e M15 (sem omitir missões visíveis).`;
 
   const compactGuide = activeMissions
@@ -1864,7 +1874,7 @@ export async function analyzeMediaClientSide(params: {
   const JSON_SCHEMA_HINT = `
 RESPONDA ESTRITAMENTE COM UM ÚNICO OBJETO JSON VÁLIDO (sem markdown) neste formato:
 {
-  "robotActionsObserved": ["ação 1 observada no tapete/vídeo", "ação 2..."],
+  "robotActionsObserved": ["trajeto e ação 1 observada no tapete/vídeo", "ação 2..."],
   "matZonesAudit": "Oeste: ... | Centro/Árvore: ... | Leste: ... | Bases M13-M15: ...",
   "estimatedTotalScore": number,
   "totalTimeFormatted": "MM:SS",
@@ -1892,7 +1902,7 @@ RESPONDA ESTRITAMENTE COM UM ÚNICO OBJETO JSON VÁLIDO (sem markdown) neste for
 Árbitro oficial FIRST LEGO League (Temporada BIOGLOW).
 ${segmentNote ? `TRECHO / MÍDIA ANALISADA: ${segmentNote}\n` : ''}${alreadyDetectedSummary ? `CONTEXTO PRESERVADO DAS PARTES ANTERIORES (NÃO PERDER MISSÕES JÁ CONFIRMADAS — FOQUE EM COMPLETAR COM AS NOVAS OU MELHORAR EVIDÊNCIAS):\n${alreadyDetectedSummary}\n\n` : ''}${modeInstruction}
 ${scopeInstruction}
-${hasGabarito ? `GABARITO ATIVO (${allRefCandidates.length} referências): compare com o estado final.` : 'Avalie estritamente pelo Livro de Regras oficial e Mapa de Posições abaixo.'}
+${hasGabarito ? `GABARITO ATIVO (${allRefCandidates.length} referências): compare apenas o estado de pontuação com os exemplos anexos.` : 'Avalie estritamente pelo Livro de Regras oficial e Mapa de Posições abaixo.'}
 ${trainingPromptSection}
 ${rulebookRefereeSection}
 VALORES VÁLIDOS DE PONTUAÇÃO:
@@ -1900,10 +1910,10 @@ ${compactGuide}
 `;
 
   const buildSlimPrompt = (segmentNote = '', alreadyDetectedSummary = '') => `
-Árbitro FLL BIOGLOW (${normalizedMode === 'execution' ? 'EXECUÇÃO: só o que o robô tocou/moveu' : 'ROUND COMPLETO: tapete inteiro M01–M15 + M10 intacta'}).
+Árbitro FLL BIOGLOW (${normalizedMode === 'execution' ? 'EXECUÇÃO: compare antes × depois e pontue tudo que o robô moveu/alterou, mesmo se o chassi tapou a alavanca' : 'ROUND COMPLETO: tapete inteiro M01–M15 + M10 intacta'}).
 ${segmentNote ? `MÍDIA: ${segmentNote}\n` : ''}${alreadyDetectedSummary ? `JÁ DETECTADAS ANTES: ${alreadyDetectedSummary}\n` : ''}${scopeInstruction}
 Bases: M13=${effectiveDockConfig.m13}, M14=${effectiveDockConfig.m14}, M15=${effectiveDockConfig.m15}.
-Primeiro narre o que viu em "robotActionsObserved" e "matZonesAudit"; nunca devolva 0 pontos se houve ação ou missão pontuada.
+Mãos na Zona de Lançamento são normais entre saídas; compare Quadro Inicial × Quadros do Meio × Quadro Final para listar o trajeto em "robotActionsObserved" e as missões pontuadas.
 ${trainingPromptSection}
 REGRAS & PONTOS:
 ${compactGuide}
@@ -2012,7 +2022,11 @@ ${compactGuide}
           errObj.status = data?.code || res.status;
           throw errObj;
         }
-        return data?.parsedData ?? {};
+        const parsed = data?.parsedData ?? {};
+        if (parsed && typeof parsed === 'object') {
+          parsed.__usedVideoClip = Boolean(data?.usedVideoClip);
+        }
+        return parsed;
       }
 
       const activeMedia = useSlimNow ? await packMediaPartsUltraSlim(mediaParts) : mediaParts;
@@ -2035,7 +2049,22 @@ ${compactGuide}
         });
       };
 
-      let bodyJson = buildBodyJson([...compactRefs, ...compactTrain, { text: 'MÍDIA DO ROUND:' }, ...activeMedia], activePrompt);
+      let bodyJson = buildBodyJson(
+        [
+          { text: 'MÍDIA REAL DO ROUND (analise primeiro cada movimento e mudança no tapete acima):' },
+          ...activeMedia,
+          ...([...compactRefs, ...compactTrain].length > 0
+            ? [
+                {
+                  text: 'REFERÊNCIAS DE APOIO / GABARITO (EXEMPLOS ESTÁTICOS — NÃO CONFUNDIR COM O VÍDEO ACIMA):',
+                },
+                ...compactRefs,
+                ...compactTrain,
+              ]
+            : []),
+        ],
+        activePrompt
+      );
 
       if (!useSlimNow && bodyJson.length > 3_400_000) {
         const slimMedia = await packMediaPartsUltraSlim(mediaParts);
@@ -2209,8 +2238,12 @@ ${compactGuide}
       }
       const rawText = String(data?.choices?.[0]?.message?.content || '');
       const parsed = extractJsonObjectFromText(rawText);
-      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.missionsDetected)) {
+      const list = extractRawMissionsArray(parsed);
+      if (!parsed || typeof parsed !== 'object' || (list.length === 0 && !Array.isArray(parsed.missionsDetected) && !Array.isArray(parsed.missions))) {
         throw new Error(`Modelo ${candidate.model} retornou resposta incompleta sem missões.`);
+      }
+      if (!Array.isArray(parsed.missionsDetected)) {
+        parsed.missionsDetected = list;
       }
       return parsed;
     } catch (err) {
@@ -2222,10 +2255,10 @@ ${compactGuide}
 
   /**
    * Walks the entire multi-key + multi-model failover queue for ONE segment or image.
-   * Auto-compresses to ultra-slim mode on any size/token limit and jumps to backups without losing progress!
+   * Includes a Zero-Mission Consistency Rescue Audit so no AI returns 0 pts while reporting robot movement!
    */
   const executeWithZeroLossFailover = async (
-    mediaParts: any[],
+    mediaPartsOrLoader: any[] | (() => Promise<any[]>),
     promptText: string,
     progressPct: number,
     stepTitle: string,
@@ -2234,25 +2267,124 @@ ${compactGuide}
     slimPromptText?: string,
     preparedVideo?: { sessionId: string; segmentIndex: number; hasVideoClip: boolean }
   ): Promise<{ parsedData: any; candidate: RouteCandidate }> => {
-    const queue = buildFailoverRouteQueue({
+    let queue = buildFailoverRouteQueue({
       slots: activeSlots,
       modelsBySlotId,
       stickyRouteKey,
       isCooledDown,
     });
 
+    if (forceAlternativeRoute && queue.length > 1) {
+      queue = [...queue.slice(1), queue[0]];
+    }
+
     if (queue.length === 0) {
       throw new Error('Nenhum modelo de visão disponível nas chaves configuradas.');
     }
 
+    let cachedResolvedMediaParts: any[] | null = Array.isArray(mediaPartsOrLoader) ? mediaPartsOrLoader : null;
+    const resolveMediaParts = async (): Promise<any[]> => {
+      if (cachedResolvedMediaParts) return cachedResolvedMediaParts;
+      cachedResolvedMediaParts =
+        typeof mediaPartsOrLoader === 'function' ? await mediaPartsOrLoader() : [];
+      return cachedResolvedMediaParts;
+    };
+
     let lastErr: unknown = null;
     let sawTransient = false;
     let sawPayloadLimit = false;
+    let bestZeroFallback: { parsedData: any; candidate: RouteCandidate } | null = null;
 
-    const invokeCandidate = (cand: RouteCandidate, skipRefs: boolean, ultraSlim: boolean) =>
-      cand.provider === 'gemini'
-        ? executeGeminiCandidate(cand, mediaParts, promptText, skipRefs, ultraSlim, slimPromptText, preparedVideo)
-        : executeOpenAiCompatibleCandidate(cand, mediaParts, promptText, skipRefs, ultraSlim, slimPromptText);
+    const invokeCandidate = async (
+      cand: RouteCandidate,
+      skipRefs: boolean,
+      ultraSlim: boolean,
+      overridePrompt?: string
+    ) => {
+      const pText = overridePrompt || promptText;
+      const canUsePreparedServerClip =
+        cand.provider === 'gemini' &&
+        Boolean(preparedVideo?.sessionId) &&
+        !ultraSlim &&
+        !cand.model.startsWith('gemma-');
+      if (canUsePreparedServerClip) {
+        return executeGeminiCandidate(cand, [], pText, skipRefs, ultraSlim, slimPromptText, preparedVideo);
+      }
+      const mParts = await resolveMediaParts();
+      return cand.provider === 'gemini'
+        ? executeGeminiCandidate(cand, mParts, pText, skipRefs, ultraSlim, slimPromptText, preparedVideo)
+        : executeOpenAiCompatibleCandidate(cand, mParts, pText, skipRefs, ultraSlim, slimPromptText);
+    };
+
+    const runZeroMissionRescueIfNeeded = async (
+      cand: RouteCandidate,
+      initialParsed: any
+    ): Promise<{ parsedData: any; shouldTryNextRoute: boolean }> => {
+      const rawList = extractRawMissionsArray(initialParsed);
+      const validDetected = rawList.filter((m) => {
+        const code = normalizeMissionCode(m?.missionCode);
+        return allowedCodesList.includes(code);
+      });
+      const positiveScoreCount = validDetected.filter((m) => parseScoreNumber(m?.estimatedScore) > 0).length;
+      const hasActivity = hasObservedMatActivityOrChanges(initialParsed);
+      const isSuspiciousZero =
+        (validDetected.length === 0 && (normalizedMode === 'full_round' || hasActivity)) ||
+        (positiveScoreCount === 0 && hasActivity);
+
+      if (!isSuspiciousZero) {
+        return { parsedData: initialParsed, shouldTryNextRoute: false };
+      }
+
+      // Run ONE targeted Consistency Rescue Re-Audit quoting what the model itself observed
+      const observedExcerpt = [
+        ...(Array.isArray(initialParsed?.robotActionsObserved) ? initialParsed.robotActionsObserved : []),
+        initialParsed?.matZonesAudit,
+        initialParsed?.summary,
+      ]
+        .map((x) => String(x || '').trim())
+        .filter(Boolean)
+        .join(' | ')
+        .slice(0, 700);
+
+      onProgress(
+        Math.min(95, progressPct + 4),
+        `${stepTitle} · Auditoria dupla anti-zero (${cand.model})...`,
+        {
+          ...telemetryBase,
+          activeSlotId: cand.slotId,
+          activeProvider: cand.provider,
+          activeModel: cand.model,
+        }
+      );
+
+      const rescuePrompt = `${promptText}
+
+AUDITORIA DE CONSISTÊNCIA OBRIGATÓRIA (2ª VERIFICAÇÃO):
+Na análise anterior você relatou: "${observedExcerpt || 'movimento / leitura do tapete'}", porém retornou 0 pontos ou lista de missões vazia!
+REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
+1. Em FLL, quando o chassi do robô passa perto de uma missão e tapa o encaixe, ou quando dois robôs saem em momentos diferentes, compare o QUADRO INICIAL vs QUADROS DO MEIO vs QUADRO FINAL para ver que peças mudaram de lugar!
+2. Mesmo que uma tentativa tenha falhado parcialmente ou o contato exato no tapete esteja duvidoso pela câmera, NÃO zere em silêncio: liste as missões com a pontuação provável e defina "needsVerification": true (ou status "failed" e 0 pts se realmente não pontuou).
+3. ${
+        normalizedMode === 'full_round'
+          ? 'No modo ROUND COMPLETO, inclua TODAS as missões visivelmente pontuadas na mesa (incluindo M10 — aranha e caramujo intactos no centro = 20 pts, caso não tenham sido derrubados).'
+          : 'No modo EXECUÇÃO, liste TODAS as missões pelas quais o robô/anexo passou ou alterou neste trecho.'
+      }`;
+
+      try {
+        const rescueData = await invokeCandidate(cand, true, false, rescuePrompt);
+        const rescueList = extractRawMissionsArray(rescueData).filter((m) =>
+          allowedCodesList.includes(normalizeMissionCode(m?.missionCode))
+        );
+        const rescuePositive = rescueList.filter((m) => parseScoreNumber(m?.estimatedScore) > 0).length;
+        if (rescuePositive > positiveScoreCount || rescueList.length > validDetected.length) {
+          return { parsedData: rescueData, shouldTryNextRoute: false };
+        }
+      } catch {
+        // Keep initial observation and let failover try next healthy route if available
+      }
+
+      return { parsedData: initialParsed, shouldTryNextRoute: true };
+    };
 
     for (let i = 0; i < queue.length; i++) {
       if (signal?.aborted) throw new Error('ABORTED');
@@ -2295,17 +2427,25 @@ ${compactGuide}
           }
         }
 
-        if (!parsedData || typeof parsedData !== 'object' || !Array.isArray(parsedData.missionsDetected)) {
+        const listAfterRaw = extractRawMissionsArray(parsedData);
+        if (!parsedData || typeof parsedData !== 'object' || (!Array.isArray(parsedData.missionsDetected) && listAfterRaw.length === 0)) {
           throw new Error(`Resposta incompleta de ${cand.model} (sem lista de missões).`);
         }
+        if (!Array.isArray(parsedData.missionsDetected)) {
+          parsedData.missionsDetected = listAfterRaw;
+        }
 
-        // Do not accept an empty 0-mission result from a non-Gemini fast provider if a Gemini route hasn't checked yet
+        const audited = await runZeroMissionRescueIfNeeded(cand, parsedData);
+        parsedData = audited.parsedData;
+
         if (
-          cand.provider !== 'gemini' &&
-          parsedData.missionsDetected.length === 0 &&
-          queue.slice(i + 1).some((nextCand) => nextCand.provider === 'gemini' && !isCooledDown(nextCand.routeKey))
+          audited.shouldTryNextRoute &&
+          queue.slice(i + 1).some((nextCand) => !isCooledDown(nextCand.routeKey))
         ) {
-          throw new Error(`${cand.model} retornou 0 missões — verificando com Google Gemini.`);
+          if (!bestZeroFallback) {
+            bestZeroFallback = { parsedData, candidate: cand };
+          }
+          throw new Error(`${cand.model} retornou 0 pontos apesar de atividade/tapete — verificando outro modelo.`);
         }
 
         stickyRouteKey = cand.routeKey;
@@ -2313,7 +2453,9 @@ ${compactGuide}
       } catch (err: any) {
         if (signal?.aborted || String(err?.message || '') === 'ABORTED') throw new Error('ABORTED');
         lastErr = err;
-        markRouteCooldown(cand.routeKey, err);
+        if (!String(err?.message || '').includes('verificando outro modelo')) {
+          markRouteCooldown(cand.routeKey, err);
+        }
         if (stickyRouteKey === cand.routeKey) stickyRouteKey = null;
 
         if (isPayloadOrTokenLimitError(err)) sawPayloadLimit = true;
@@ -2323,6 +2465,10 @@ ${compactGuide}
           await new Promise((r) => window.setTimeout(r, 250));
         }
       }
+    }
+
+    if (bestZeroFallback) {
+      return bestZeroFallback;
     }
 
     // Retry pass across healthy/diverse slots (uses ultra-slim automatically if any limit was seen)
@@ -2435,7 +2581,8 @@ ${compactGuide}
       relevantTraining.length,
       cleanedInformed,
       effectiveDockConfig,
-      normalizedMode
+      normalizedMode,
+      false
     );
     const modelLabel =
       candidate.apiKey === SERVER_GEMINI_KEY_TOKEN
@@ -2445,6 +2592,7 @@ ${compactGuide}
       ...sanitized,
       modelUsed: modelLabel,
       modelsUsedHistory: [modelLabel],
+      usedRealVideo: false,
       totalExpectedParts: 1,
       completedPartsCount: 1,
       pendingPartsCount: 0,
@@ -2685,26 +2833,47 @@ ${compactGuide}
 
     const pMeta = preparedSegMeta.get(seg.index);
     const frameKey = `${checkpointKey}|kf960|${seg.index}`;
-    let frames = pMeta?.keyframes || memoryFrameCache.get(frameKey);
-    if (!frames || frames.length === 0) {
-      frames = await extractVideoSegmentKeyframes(mediaFile, seg.startSec, seg.endSec, 6, signal, 960, 0.82);
-      memoryFrameCache.set(frameKey, frames);
-    }
 
-    // Build crisp individual chronological keyframes (NEVER tiny 340px mosaic collages!)
-    const frameParts: any[] = [];
-    frames.slice(0, 6).forEach((kf, kfIdx, arr) => {
-      const role =
-        kfIdx === 0
-          ? 'INÍCIO DO TRECHO'
-          : kfIdx === arr.length - 1
-          ? 'FIM DO TRECHO (estado final visível)'
-          : `INSTANTE #${kfIdx + 1}`;
-      frameParts.push({
-        text: `${role} (${formatTimeMMSS(kf.timestampSec)}):`,
+    // Lazy keyframe loader: if MP4 clip is ready on server, only fetch/decode 960px frames if a fallback route (Gemma/Groq/OpenRouter/ultraSlim) runs!
+    const loadSegmentFrameParts = async (): Promise<any[]> => {
+      let frames = (pMeta?.keyframes && pMeta.keyframes.length > 0 ? pMeta.keyframes : undefined) || memoryFrameCache.get(frameKey);
+      if ((!frames || frames.length === 0) && preparedSessionId) {
+        try {
+          const rf = await fetch(`./api/video/prepared-frames/${encodeURIComponent(preparedSessionId)}/${seg.index}`, {
+            signal,
+          });
+          if (rf.ok) {
+            const j = await rf.json().catch(() => ({}));
+            if (Array.isArray(j?.keyframes) && j.keyframes.length > 0) {
+              const kfList = j.keyframes as Array<{ timestampSec: number; base64Data: string }>;
+              frames = kfList;
+              memoryFrameCache.set(frameKey, kfList);
+            }
+          }
+        } catch {
+          // fallback to browser decode below
+        }
+      }
+      if (!frames || frames.length === 0) {
+        frames = await extractVideoSegmentKeyframes(mediaFile, seg.startSec, seg.endSec, 6, signal, 960, 0.82);
+        memoryFrameCache.set(frameKey, frames);
+      }
+
+      const partsOut: any[] = [];
+      frames.slice(0, 6).forEach((kf, kfIdx, arr) => {
+        const role =
+          kfIdx === 0
+            ? 'INÍCIO DO TRECHO'
+            : kfIdx === arr.length - 1
+            ? 'FIM DO TRECHO (estado final visível)'
+            : `INSTANTE #${kfIdx + 1}`;
+        partsOut.push({
+          text: `${role} (${formatTimeMMSS(kf.timestampSec)}):`,
+        });
+        partsOut.push({ inlineData: { mimeType: 'image/jpeg', data: kf.base64Data } });
       });
-      frameParts.push({ inlineData: { mimeType: 'image/jpeg', data: kf.base64Data } });
-    });
+      return partsOut;
+    };
 
     const priorSummaryMap = new Map<string, number>();
     for (const prevSeg of partResults) {
@@ -2741,7 +2910,7 @@ ${compactGuide}
           : undefined;
 
       const { parsedData, candidate } = await executeWithZeroLossFailover(
-        frameParts,
+        preparedVideoRef ? loadSegmentFrameParts : await loadSegmentFrameParts(),
         promptText,
         basePct + 4,
         isSingleSegment ? `Analisando vídeo (${label})` : `Parte ${i + 1}/${segments.length} (${label})`,
@@ -2762,7 +2931,8 @@ ${compactGuide}
         relevantTraining.length,
         cleanedInformed,
         effectiveDockConfig,
-        normalizedMode
+        normalizedMode,
+        Boolean(parsedData?.__usedVideoClip)
       );
       const usedLabel =
         candidate.apiKey === SERVER_GEMINI_KEY_TOKEN
@@ -2770,14 +2940,21 @@ ${compactGuide}
           : `Chave ${candidate.slotId} (${candidate.provider}:${candidate.model})`;
       lastUsedLabel = usedLabel;
 
-      completedMap.set(seg.index, {
-        index: seg.index,
-        startSec: seg.startSec,
-        endSec: seg.endSec,
-        successfulModel: usedLabel,
-        sanitized,
-      });
-      saveProgressCheckpoint();
+      // Never lock a suspicious 0-mission segment into checkpoint cache so retry starts fresh
+      const suspiciousZeroResult =
+        sanitized.missionsDetected.length === 0 &&
+        (normalizedMode === 'full_round' || hasObservedMatActivityOrChanges(parsedData));
+
+      if (!suspiciousZeroResult) {
+        completedMap.set(seg.index, {
+          index: seg.index,
+          startSec: seg.startSec,
+          endSec: seg.endSec,
+          successfulModel: usedLabel,
+          sanitized,
+        });
+        saveProgressCheckpoint();
+      }
 
       partResults.push({
         startSec: seg.startSec,

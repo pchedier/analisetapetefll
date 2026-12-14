@@ -21,13 +21,13 @@ export const M15_BONUS_BY_DOCK: Record<Exclude<DockLocation, 'auto'>, string> = 
 
 export const DEFAULT_BIOGLOW_RULEBOOK: RulebookKnowledge = {
   source: 'built_in',
-  updatedAt: '2026-12-09T00:00:00.000Z',
+  updatedAt: '2026-12-14T00:00:00.000Z',
   generalRules: [
-    'ESTADO INICIAL vs FINAL: Em vídeos com o robô agindo, só pontue uma missão se houver alteração real visível em relação à posição inicial no tapete OU se o estado final oficial da missão estiver claramente cumprido (com exceção da M10, que já inicia pontuando).',
-    'REGRA DA M10 (NÃO DERRUBAR): A aranha e o caramujo começam na posição inicial pontuando 10 pts cada. NUNCA inclua M10 automaticamente em análises parciais ou vídeos que não mostram o centro do tapete intacto ao final do round, a menos que o operador peça ou o robô passe pela M10.',
-    'RESTRIÇÃO DE EQUIPAMENTO ("No Equipment"): Missões com restrição de equipamento (M01, M04, M05, M07, M09, M10, M12, M15) perdem a pontuação se o robô ou qualquer equipamento estiver tocando o modelo da missão no fim da partida.',
-    'TOQUE vs CONTIDO ("Touching" / "In"): Quando a regra exige "tocando o tapete" (M08, M11, M14 bônus, M15 escotilha), o objeto deve realmente encostar no tapete. Se um ângulo de câmera impedir certeza de contato, marque needsVerification = true e pergunte ao operador.',
-    'BENEFÍCIO DA DÚVIDA / TRANSPARÊNCIA: Em zonas cinzentas (contato no limite, peça parcialmente coberta, dúvida de equipamento tocando no fim), não invente certeza nem zere em silêncio — marque needsVerification = true com verificationQuestion clara.',
+    'ESTADO INICIAL vs FINAL: Compare sempre o início com o fim. Sempre que um modelo mudar da posição inicial OU cumprir o estado final pontuável OU o robô interagir diretamente com ele, INCLUA essa missão em missionsDetected (nunca omita em silêncio).',
+    'REGRA DA M10 (MICRO-HABITATS): A aranha e o caramujo começam na posição inicial pontuando 10 pts cada (máx 20 pts). No modo ROUND COMPLETO, pontue M10 sempre que os habitats intactos estiverem visíveis no tapete. No modo EXECUÇÃO, só inclua M10 se o robô passou perto/tocou ou se o operador marcou M10.',
+    'CHASSI TAPANDO O MECANISMO: Em vídeos reais da mesa, o chassi do robô frequentemente encobre o pino/alavanca durante a ação. Se o robô entrou na zona da missão e/ou a peça mudou de posição depois, PONTUE a missão e use needsVerification = true se quiser que o operador confirme um detalhe fino.',
+    'TOQUE vs CONTIDO ("Touching" / "In") & EQUIPAMENTO: Quando a regra exige "tocando o tapete" (M08, M11, M14 bônus, M15 escotilha) ou "sem equipamento" (M01, M04, M05, M07, M09, M10, M12, M15) e o ângulo da câmera não permitir ver 2mm de folga, NÃO zere nem omita: pontue o estado visual aparente com needsVerification = true e pergunte ao operador.',
+    'TENTATIVAS FALHAS VISÍVEIS: Se o robô visivelmente empurrou/tocou uma missão mas não a concluiu, registre a missão com status "failed", estimatedScore = 0 e needsVerification = true explicando o que ocorreu.',
     'M07 EM ROUND TEST SOLO: O bônus de +10 pts da M07 exige conexão com a raiz da mesa adversária. Em treinos individuais com apenas uma mesa, a pontuação máxima visível da M07 é 20 pts.',
   ],
   interchangeableDockRules: [
@@ -42,9 +42,9 @@ export const DEFAULT_BIOGLOW_RULEBOOK: RulebookKnowledge = {
       zone: 'Centro Inferior (próximo à Área de Lançamento Direita)',
       initialState: 'Drone preto/azul encostado no tapete sobre o trilho inclinado; placa Mapa LiDAR na posição inicial sem inversão e marcador vermelho fora da área de levantamento.',
       scoringRules:
-        'Drone NÃO está mais tocando o tapete = 20 pts. Bônus adicional: mapa LiDAR completamente invertido COM a peça vermelha (marcador de varredura) pelo menos parcialmente dentro da área de levantamento = +10 pts (total 30 pts). Valores válidos: [0, 20, 30].',
+        'Drone levantado fora do tapete = 20 pts. Bônus adicional: mapa LiDAR invertido com marcador vermelho na área de levantamento = +10 pts (total 30 pts). Valores válidos: [0, 20, 30].',
       commonTraps:
-        'Se o drone subiu um pouco mas ainda encosta no tapete ou em equipamento no final, vale 0 pts. Não dê 30 pts sem confirmar o marcador vermelho dentro da área após inversão do mapa.',
+        'Se o drone visivelmente subiu na rampa/trilho mas o contato residual com o tapete ou marcador vermelho não estiver nítido na câmera, pontue 20 pts com needsVerification = true para o operador confirmar.',
       hasEquipmentConstraint: true,
     },
     M02: {
@@ -55,7 +55,7 @@ export const DEFAULT_BIOGLOW_RULEBOOK: RulebookKnowledge = {
       scoringRules:
         '10 pts para cada semente que NÃO está mais tocando o pendúnculo (máx 3 sementes = 30 pts). Valores válidos: [0, 10, 20, 30].',
       commonTraps:
-        'Não confundir a haste verde curva da M02 (centro-esquerda) com a trepadeira da M08 (árvore central superior) nem com a raiz da M05 (topo-esquerda). Conte exatamente quantas sementes soltaram.',
+        'Diferencie a haste verde curva da M02 (centro-esquerda) da trepadeira da M08 (árvore central superior) e da raiz da M05 (topo-esquerda). Se algumas sementes caíram e a contagem exata (1, 2 ou 3) estiver difícil de longe, estime e marque needsVerification = true.',
       hasEquipmentConstraint: false,
     },
     M03: {
@@ -64,9 +64,9 @@ export const DEFAULT_BIOGLOW_RULEBOOK: RulebookKnowledge = {
       zone: 'Lado Esquerdo Médio',
       initialState: 'Rocha cinza/verde na posição fechada inicial com a bandeira da pesquisa levantada.',
       scoringRules:
-        'Bandeira da pesquisa abaixada = 20 pts. Bônus adicional: pedra devolvida à sua posição inicial original = +10 pts (total 30 pts). Valores válidos: [0, 20, 30].',
+        'Bandeira da pesquisa abaixada = 20 pts. Bônus adicional: pedra devolvida à posição inicial fechada = +10 pts (total 30 pts). Valores válidos: [0, 20, 30].',
       commonTraps:
-        'Se o robô baixou a bandeira mas deixou a pedra aberta/virada fora da posição original, vale 20 pts e não 30 pts.',
+        'Se a bandeira baixou mas a pedra ficou aberta/girada fora da posição original, pontue 20 pts (não 30 pts).',
       hasEquipmentConstraint: false,
     },
     M04: {
@@ -75,9 +75,9 @@ export const DEFAULT_BIOGLOW_RULEBOOK: RulebookKnowledge = {
       zone: 'Canto Superior Esquerdo',
       initialState: 'Ninho verde com as folhas marrons posicionadas e o grilo-esperança verde em sua posição inicial no topo/habitat.',
       scoringRules:
-        '1 folha completamente removida sem tocar o ninho = 10 pts. Bônus: 2ª folha completamente removida sem tocar o ninho E grilo-esperança na posição inicial = +20 pts (total 30 pts). REGRA CRÍTICA: se o grilo-esperança sair do habitat ao final da partida = 0 pts.',
+        '1 folha removida sem tocar o ninho = 10 pts. 2ª folha removida sem tocar o ninho COM grilo-esperança no habitat = 30 pts. Se o grilo-esperança sair claramente do habitat = 0 pts (status failed). Valores válidos: [0, 10, 30].',
       commonTraps:
-        'Confira sempre onde está o grilo verde no quadro final: se ele caiu fora do habitat, a M04 inteira cai para 0 pts mesmo com folhas removidas!',
+        'Verifique se o grilo verde permaneceu no topo/habitat. Se folhas saíram do ninho mas não der para ver o grilo com clareza na câmera, pontue as folhas removidas e marque needsVerification = true.',
       hasEquipmentConstraint: true,
     },
     M05: {
@@ -88,7 +88,7 @@ export const DEFAULT_BIOGLOW_RULEBOOK: RulebookKnowledge = {
       scoringRules:
         'Raiz parcialmente estendida = 10 pts; raiz completamente estendida até o batente = 20 pts. Valores válidos: [0, 10, 20].',
       commonTraps:
-        'Se estiver apenas meio empurrada, marque 10 pts (parcial) ou destaque dúvida se o batente final estiver obstruído pela câmera.',
+        'Se a raiz saiu da posição recolhida mas o batente final estiver parcialmente coberto, marque 10 ou 20 pts com needsVerification = true.',
       hasEquipmentConstraint: true,
     },
     M06: {
@@ -97,9 +97,9 @@ export const DEFAULT_BIOGLOW_RULEBOOK: RulebookKnowledge = {
       zone: 'Topo Direita-Centro',
       initialState: 'Formiga fora do contato final esperado e fragmentos de folha fora do ninho.',
       scoringRules:
-        'A formiga DEVE estar tocando o ninho E cada fragmento de folha contido dentro do ninho vale 10 pts (máx 3 fragmentos = 30 pts). Se a formiga não tocar o ninho, vale 0 pts. Valores válidos: [0, 10, 20, 30].',
+        'Formiga tocando o ninho E cada fragmento de folha dentro do ninho = 10 pts cada (máx 3 fragmentos = 30 pts). Valores válidos: [0, 10, 20, 30].',
       commonTraps:
-        'Verifique duas condições simultâneas: (1) formiga tocando o ninho e (2) quantos fragmentos estão realmente dentro do ninho.',
+        'Avalie o conjunto formiga + ninho + fragmentos. Se fragmentos entraram mas o toque da formiga estiver no limite visual, pontue e marque needsVerification = true.',
       hasEquipmentConstraint: false,
     },
     M07: {
@@ -108,9 +108,9 @@ export const DEFAULT_BIOGLOW_RULEBOOK: RulebookKnowledge = {
       zone: 'Topo Direita (ao lado da M06)',
       initialState: 'Estrutura branca de micélio recolhida.',
       scoringRules:
-        'Micélio completamente estendido = 20 pts. Bônus de conexão com a raiz da mesa adversária = +10 pts (total 30 pts; em treinos solo não há mesa adversária, então o máximo é 20 pts). Valores válidos: [0, 20, 30].',
+        'Micélio completamente estendido = 20 pts. Bônus de conexão com a raiz da mesa adversária = +10 pts (máx 20 pts em treino de mesa única). Valores válidos: [0, 20, 30].',
       commonTraps:
-        'Não dê 30 pts em treino de mesa única onde não existe parede/mesa adversária conectada.',
+        'Em treino solo com apenas uma mesa visível, use 20 pts quando estendido.',
       hasEquipmentConstraint: true,
     },
     M08: {
@@ -119,9 +119,9 @@ export const DEFAULT_BIOGLOW_RULEBOOK: RulebookKnowledge = {
       zone: 'Centro Superior (base da árvore grande)',
       initialState: 'Trepadeira verde articulada recolhida/erguida sem encostar no tapete.',
       scoringRules:
-        'A trepadeira está desenrolada E tocando o tapete = 30 pts. Caso contrário = 0 pts. Valores válidos: [0, 30].',
+        'Trepadeira desenrolada e abaixada até o tapete = 30 pts. Valores válidos: [0, 30].',
       commonTraps:
-        'Se a trepadeira desceu parcialmente mas ainda paira no ar sem tocar o tapete, marque needsVerification = true para confirmar se encosta no tapete.',
+        'Se a trepadeira verde desceu da árvore mas a folga com o tapete não estiver nítida de longe, pontue 30 pts com needsVerification = true para confirmar toque no tapete.',
       hasEquipmentConstraint: false,
     },
     M09: {
@@ -130,9 +130,9 @@ export const DEFAULT_BIOGLOW_RULEBOOK: RulebookKnowledge = {
       zone: 'Centro Superior (árvore alta)',
       initialState: 'Plataforma bege abaixada, armadilha fotográfica não instalada e semente tocando a árvore.',
       scoringRules:
-        '3 critérios independentes de 10 pts cada (máx 30 pts): (1) plataforma elevada (10), (2) armadilha fotográfica instalada (10), (3) semente não está mais tocando a árvore (10). Valores válidos: [0, 10, 20, 30].',
+        '3 critérios independentes de 10 pts cada (máx 30 pts): (1) plataforma elevada (10), (2) armadilha fotográfica instalada (10), (3) semente solta sem tocar a árvore (10). Valores válidos: [0, 10, 20, 30].',
       commonTraps:
-        'Não misture M09 (topo da árvore) com M08 (trepadeira na base da mesma árvore). Avalie cada um dos 3 sub-itens separadamente.',
+        'Separe M09 (topo da árvore) de M08 (trepadeira na base da mesma árvore) e some cada sub-item realizado.',
       hasEquipmentConstraint: true,
     },
     M10: {
@@ -143,7 +143,7 @@ export const DEFAULT_BIOGLOW_RULEBOOK: RulebookKnowledge = {
       scoringRules:
         'Habitat da aranha na posição inicial original = 10 pts; habitat do caramujo na posição inicial original = 10 pts (máx 20 pts). Valores válidos: [0, 10, 20].',
       commonTraps:
-        'Como ela começa pronta no tapete, NÃO marque M10 em análises automáticas se o robô não interagiu com ela nem foi mostrado o centro completo no final (salvo se o operador selecionar M10).',
+        'No modo Round Completo, inclua M10 sempre que os habitats intactos estiverem visíveis. No modo Execução, só inclua se o robô interagiu perto dela ou o operador selecionou M10.',
       hasEquipmentConstraint: true,
     },
     M11: {
@@ -152,9 +152,9 @@ export const DEFAULT_BIOGLOW_RULEBOOK: RulebookKnowledge = {
       zone: 'Centro-Direita',
       initialState: 'Cobertura/tampa articulada da raiz levantada/fechada.',
       scoringRules:
-        'Cobertura da raiz abaixada E tocando o tapete = 20 pts. Valores válidos: [0, 20].',
+        'Cobertura da raiz abaixada tocando o tapete = 20 pts. Valores válidos: [0, 20].',
       commonTraps:
-        'A tampa precisa baixar totalmente até encostar no tapete; parada no meio do caminho = 0 pts.',
+        'Se a tampa abaixou e o toque final no tapete estiver na dúvida pela distância, pontue 20 pts com needsVerification = true; se parou claramente erguida no meio, registre failed (0 pts).',
       hasEquipmentConstraint: false,
     },
     M12: {
@@ -165,7 +165,7 @@ export const DEFAULT_BIOGLOW_RULEBOOK: RulebookKnowledge = {
       scoringRules:
         'Bengala totalmente erguida tocando a árvore = 20 pts; suporte do tirante encaixado em volta do poste = +10 pts (máx 30 pts). Valores válidos: [0, 10, 20, 30].',
       commonTraps:
-        'Avalie os 2 sub-itens separadamente e observe se há equipamento encostando no modelo ao final.',
+        'Avalie os 2 sub-itens separadamente; se o encaixe fino não estiver visível de longe, pontue o aparente e marque needsVerification = true.',
       hasEquipmentConstraint: true,
     },
     M13: {
@@ -174,9 +174,9 @@ export const DEFAULT_BIOGLOW_RULEBOOK: RulebookKnowledge = {
       zone: 'Base Intercambiável (Mina, Cidade ou Fazenda)',
       initialState: 'Árvores jovens abaixadas na plataforma de restauração e peça de espécie-chave da equipe fora da plataforma.',
       scoringRules:
-        'Espécie-chave da equipe posicionada na plataforma de restauração E árvores jovens içadas = 30 pts. Valores válidos: [0, 30].',
+        'Espécie-chave da equipe na plataforma de restauração E árvores jovens içadas = 30 pts. Valores válidos: [0, 30].',
       commonTraps:
-        'A peça de espécie-chave trazida pelo robô precisa acionar/sustentar a elevação das árvores jovens.',
+        'Observe se o robô entregou/posicionou a peça na base e se as árvores jovens subiram.',
       hasEquipmentConstraint: false,
       interchangeableDock: true,
     },
@@ -188,7 +188,7 @@ export const DEFAULT_BIOGLOW_RULEBOOK: RulebookKnowledge = {
       scoringRules:
         'Cada semente contida na estação de replantio vale 5 pts; se TAMBÉM estiver tocando o tapete, ganha +5 pts bônus (10 pts por semente, máx 3 sementes = 30 pts). Valores válidos: [0, 5, 10, 15, 20, 25, 30].',
       commonTraps:
-        'Se a câmera não mostrar claramente se as sementes dentro da estação tocam o tapete por baixo, marque needsVerification = true para o operador confirmar entre 5 pts e 10 pts por semente.',
+        'Se as sementes estiverem na estação mas a câmera não mostrar se tocam o tapete por baixo, dê a pontuação aparente e marque needsVerification = true para confirmar 5 vs 10 pts por semente.',
       hasEquipmentConstraint: false,
       interchangeableDock: true,
     },
@@ -198,9 +198,9 @@ export const DEFAULT_BIOGLOW_RULEBOOK: RulebookKnowledge = {
       zone: 'Base Intercambiável (Mina, Cidade ou Fazenda)',
       initialState: 'Cobertura abaixada, claraboia não instalada na posição final e escotilha de compostagem fechada.',
       scoringRules:
-        '3 itens de 10 pts: (1) Cobertura elevada (10), (2) Claraboia instalada (10), (3) Escotilha de compostagem completamente aberta tocando o tapete (10). BÔNUS AMBIENTAL (+10 pts, máx 1): concedido SOMENTE se o prédio cumprir o requisito da base onde está instalado: Mina = Cobertura elevada; Cidade = Claraboia instalada; Fazenda = Escotilha aberta tocando o tapete. Valores válidos: [0, 10, 20, 30, 40].',
+        '3 itens de 10 pts: (1) Cobertura elevada (10), (2) Claraboia instalada (10), (3) Escotilha de compostagem aberta tocando o tapete (10). BÔNUS AMBIENTAL (+10 pts, máx 1): se cumprir o requisito da base onde foi colocada (Mina=Cobertura, Cidade=Claraboia, Fazenda=Escotilha). Valores válidos: [0, 10, 20, 30, 40].',
       commonTraps:
-        'O Bônus Ambiental (+10 pts) DEPENDE DA BASE! Se o usuário informou a base da M15 (ex: Cidade), só dê os +10 pts de bônus se o item correspondente daquela base (Claraboia) estiver concluído!',
+        'Se a base for Automático e não der para ler o ícone abaixo do prédio para o Bônus Ambiental (+10 pts), pontue os itens visíveis e marque needsVerification = true.',
       hasEquipmentConstraint: true,
       interchangeableDock: true,
     },
@@ -372,7 +372,16 @@ export function applyRulebookConsistencyChecks(
   }
 
   // M14 floor-touching check (5 pts vs 10 pts per seed)
-  if (code === 'M14' && score > 0 && score % 10 === 0 && !ev.includes('tapete') && !ev.includes('chão')) {
+  if (
+    code === 'M14' &&
+    score > 0 &&
+    score % 10 === 0 &&
+    !ev.includes('tapete') &&
+    !ev.includes('chão') &&
+    !ev.includes('chao') &&
+    !ev.includes('suspens') &&
+    !ev.includes('encost')
+  ) {
     needsVerification = true;
     verificationQuestion =
       verificationQuestion ||

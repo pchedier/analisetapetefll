@@ -25,7 +25,7 @@ export function normalizeCaptureMode(mode?: CaptureAnalysisMode): 'full_round' |
 
 export function normalizeMissionCode(raw: unknown): string {
   const txt = String(raw || '').trim().toUpperCase();
-  const match = txt.match(/(?:^|\b)(?:M|MISS[AÃ]O|MISSION)\s*0?(\d{1,2})\b/);
+  const match = txt.match(/(?:^|[^A-Z0-9])(?:M|MISS[AÃ]O|MISSION)[\s_:-]*0?(\d{1,2})(?=$|[^0-9])/);
   if (match?.[1]) {
     const num = Number(match[1]);
     if (num >= 1 && num <= 15) return `M${String(num).padStart(2, '0')}`;
@@ -36,6 +36,69 @@ export function normalizeMissionCode(raw: unknown): string {
     if (num >= 1 && num <= 15) return `M${String(num).padStart(2, '0')}`;
   }
   return txt;
+}
+
+export function parseScoreNumber(raw: unknown): number {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0;
+  const txt = String(raw ?? '').trim().replace(',', '.');
+  if (!txt) return 0;
+  const match = txt.match(/-?\d+(?:\.\d+)?/);
+  if (!match) return 0;
+  const n = Number(match[0]);
+  return Number.isFinite(n) ? n : 0;
+}
+
+export function normalizeConfidencePercent(raw: unknown, fallback = 70): number {
+  const n = parseScoreNumber(raw);
+  if (!raw && raw !== 0) return fallback;
+  if (n <= 0) return String(raw).trim() === '0' ? 0 : fallback;
+  const scaled = n > 0 && n <= 1 ? n * 100 : n;
+  return Math.max(0, Math.min(100, Math.round(scaled)));
+}
+
+export function extractRawMissionsArray(rawParsed: any): any[] {
+  if (!rawParsed || typeof rawParsed !== 'object') return [];
+  if (Array.isArray(rawParsed.missionsDetected)) return rawParsed.missionsDetected;
+  if (Array.isArray(rawParsed.missions)) return rawParsed.missions;
+  if (Array.isArray(rawParsed.detectedMissions)) return rawParsed.detectedMissions;
+  return [];
+}
+
+/**
+ * Checks whether the AI's own narrative fields report robot travel, piece movement, or mission zones,
+ * which contradicts returning 0 detected missions / 0 score.
+ */
+export function hasObservedMatActivityOrChanges(rawParsed: any): boolean {
+  if (!rawParsed || typeof rawParsed !== 'object') return false;
+  const combined = [
+    ...(Array.isArray(rawParsed.robotActionsObserved) ? rawParsed.robotActionsObserved : []),
+    rawParsed.matZonesAudit,
+    rawParsed.summary,
+    rawParsed.trajectoryNotes,
+    rawParsed.mechanismNotes,
+  ]
+    .map((v) => String(v || '').trim())
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+
+  if (!combined) return false;
+
+  // Explicit mission reference M01..M15 inside the narrative
+  if (/\bm0?[1-9]\b|\bm1[0-5]\b/.test(combined)) {
+    // Still avoid false positive if text only says "nenhuma missão M01..M15 foi executada" and no movement
+    const activeVerbs =
+      /mov|desloc|sa[ií]u|empurr|pux|acion|ergu|levant|solt|abert|elevad|abaix|encaix|entreg|troc|parou pr[oó]ximo|foi at[eé]|percorr|mudou|alterad|conclu|pontu|sement|trepadeira|drone|rocha|folha|formiga|fungo|plataforma|bengala|claraboia|escotilha|restaura|estac/;
+    if (activeVerbs.test(combined)) return true;
+  }
+
+  // Movement/interaction indicators outside pure static idle phrasing
+  const movementOrZoneChange =
+    /(?:saiu da|sa[ií]da|deslocou|percorreu|cruzou|atravessou|empurrou|puxou|acionou|levantou|ergueu|abaixou|soltou|abriu|encaixou|colocou|removeu|moviment|interagi|pr[oó]ximo [aà]s?\s*m\d|zona oeste|zona leste|centro|bases?\s*m1[3-5]|mudou de posi|trocou de rob[oô]|rob[oô] branco|segundo rob[oô])/;
+  const explicitlyZeroOnly =
+    /nenhum movimento|permaneceu completamente im[oó]vel durante todo|n[aã]o saiu da base em nenhum instante/;
+
+  return movementOrZoneChange.test(combined) && !explicitlyZeroOnly.test(combined);
 }
 
 export interface RouteCandidate {
@@ -99,8 +162,8 @@ export function computeVideoSegments(params: {
     ];
   }
 
-  // Split any video > 45s into lean ~42s parts (up to 8 parts for 5m+ videos) so >1m videos never exceed payloads or time out
-  const partCount = windowDur <= 45 ? 1 : Math.min(8, Math.ceil(windowDur / 42));
+  // Split any video > 22s into lean ~18s parts (up to 10 parts) so fast LEGO robot runs are never crammed or blurred
+  const partCount = windowDur <= 22 ? 1 : Math.min(10, Math.ceil(windowDur / 18));
 
   const segLen = windowDur / partCount;
   const overlapSec = partCount > 1 ? 2.0 : 0;
@@ -196,6 +259,7 @@ export interface SanitizedSegmentAnalysis {
   mechanismNotes: string;
   missionsDetected: SanitizedMissionDetection[];
   usedGabarito: boolean;
+  usedVideoClip?: boolean;
   trainingRulesApplied: number;
   gabaritoWarning?: string;
 }
@@ -282,10 +346,15 @@ export function mergeSegmentAnalyses(
   const mergedActions: string[] = [];
   for (const p of partResults) {
     const acts = Array.isArray(p.sanitized?.robotActionsObserved) ? p.sanitized.robotActionsObserved : [];
+    const timeTag =
+      partResults.length > 1
+        ? `[${formatTimeMMSS(p.startSec)}–${formatTimeMMSS(p.endSec)}] `
+        : '';
     for (const act of acts) {
       const clean = String(act || '').trim();
-      if (clean && !mergedActions.includes(clean)) {
-        mergedActions.push(clean);
+      const labeled = clean && timeTag && !clean.startsWith('[') ? `${timeTag}${clean}` : clean;
+      if (labeled && !mergedActions.includes(labeled)) {
+        mergedActions.push(labeled);
       }
     }
   }
@@ -321,6 +390,7 @@ export function mergeSegmentAnalyses(
       .slice(0, 600),
     missionsDetected: mergedMissions,
     usedGabarito: hasGabarito,
+    usedRealVideo: partResults.some((p) => Boolean(p.sanitized?.usedVideoClip)),
     trainingRulesApplied,
     partsAnalyzed: partResults.length,
     modelsUsedHistory,

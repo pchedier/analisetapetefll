@@ -5,9 +5,13 @@ import {
   buildFailoverRouteQueue,
   computeVideoSegments,
   detectAiProviderFromKey,
+  extractRawMissionsArray,
+  hasObservedMatActivityOrChanges,
   mergeSegmentAnalyses,
   normalizeCaptureMode,
+  normalizeConfidencePercent,
   normalizeMissionCode,
+  parseScoreNumber,
 } from './aiFailoverPlan';
 import {
   applyRulebookConsistencyChecks,
@@ -31,53 +35,53 @@ test('normalizeCaptureMode maps legacy and current mode keys cleanly', () => {
 });
 
 test('computeVideoSegments covers full >1-minute videos cleanly in lean chunks across full_round and execution', () => {
-  // Short clip <= 45s stays 1 part
+  // Short clip <= 22s stays 1 part
   const shortRun = computeVideoSegments({
-    totalDurationSec: 45,
+    totalDurationSec: 20,
     captureMode: 'execution',
   });
   assert.equal(shortRun.length, 1);
   assert.equal(shortRun[0].startSec, 0);
-  assert.equal(shortRun[0].endSec, 45);
+  assert.equal(shortRun[0].endSec, 20);
 
-  // 75s (>1 min) video splits cleanly into 2 parts
-  const seventyFiveSec = computeVideoSegments({
-    totalDurationSec: 75,
+  // 72s (>1 min) video splits cleanly into 4 ~18s parts with overlap
+  const seventyTwoSec = computeVideoSegments({
+    totalDurationSec: 72,
     captureMode: 'full_round',
   });
-  assert.equal(seventyFiveSec.length, 2);
-  assert.equal(seventyFiveSec[0].startSec, 0);
-  assert.equal(seventyFiveSec[1].endSec, 75);
-  assert.ok(seventyFiveSec[1].startSec < seventyFiveSec[0].endSec, 'expected overlap');
+  assert.equal(seventyTwoSec.length, 4);
+  assert.equal(seventyTwoSec[0].startSec, 0);
+  assert.equal(seventyTwoSec[3].endSec, 72);
+  assert.ok(seventyTwoSec[1].startSec < seventyTwoSec[0].endSec, 'expected overlap');
 
-  // 2m30s (150s) official round splits into 4 lean parts covering entire round
+  // 2m30s (150s) official round splits into 9 lean parts covering entire round
   const fullRound150 = computeVideoSegments({
     totalDurationSec: 150,
     captureMode: 'full_round',
   });
-  assert.equal(fullRound150.length, 4);
+  assert.equal(fullRound150.length, 9);
   assert.equal(fullRound150[0].startSec, 0);
-  assert.equal(fullRound150[3].endSec, 150);
+  assert.equal(fullRound150[8].endSec, 150);
 
-  // 4-minute long practice video (240s) splits into 6 parts so no chunk exceeds ~42s
+  // 4-minute long practice video (240s) caps at 10 segments covering full 0..240s
   const fourMinVideo = computeVideoSegments({
     totalDurationSec: 240,
     captureMode: 'execution',
   });
-  assert.equal(fourMinVideo.length, 6);
+  assert.equal(fourMinVideo.length, 10);
   assert.equal(fourMinVideo[0].startSec, 0);
-  assert.equal(fourMinVideo[5].endSec, 240);
+  assert.equal(fourMinVideo[9].endSec, 240);
 
   // Instant trim window narrows segments cleanly without re-encoding
   const trimmedRun = computeVideoSegments({
     totalDurationSec: 150,
     trimStartSec: 40,
-    trimEndSec: 80,
+    trimEndSec: 60,
     captureMode: 'execution',
   });
   assert.equal(trimmedRun.length, 1);
   assert.equal(trimmedRun[0].startSec, 40);
-  assert.equal(trimmedRun[0].endSec, 80);
+  assert.equal(trimmedRun[0].endSec, 60);
 });
 
 test('buildFailoverRouteQueue keeps sticky working route first and pushes cooled-down routes behind backups', () => {
@@ -259,12 +263,56 @@ test('BIOGLOW spatial map, Full Round vs Execution rules, and consistency checks
   assert.match(m15ExplicitCity.ruleReference || '', /Cidade/i);
 });
 
-test('normalizeMissionCode handles shorthand, titles, and bare numbers cleanly', () => {
+test('normalizeMissionCode handles shorthand, underscores, brackets, titles, and bare numbers cleanly', () => {
   assert.equal(normalizeMissionCode('M01'), 'M01');
   assert.equal(normalizeMissionCode('m1'), 'M01');
+  assert.equal(normalizeMissionCode('M08_Emaranhado'), 'M08');
+  assert.equal(normalizeMissionCode('[M04]'), 'M04');
   assert.equal(normalizeMissionCode('M04 - Folhas da Sorte'), 'M04');
   assert.equal(normalizeMissionCode('Missão 8'), 'M08');
+  assert.equal(normalizeMissionCode('Missao01'), 'M01');
   assert.equal(normalizeMissionCode('15'), 'M15');
   assert.equal(normalizeMissionCode('GERAL'), 'GERAL');
+});
+
+test('parseScoreNumber, normalizeConfidencePercent, and extractRawMissionsArray handle model output variations', () => {
+  assert.equal(parseScoreNumber(30), 30);
+  assert.equal(parseScoreNumber('30 pts'), 30);
+  assert.equal(parseScoreNumber('+20 pontos'), 20);
+  assert.equal(parseScoreNumber('10,5'), 10.5);
+  assert.equal(parseScoreNumber(undefined), 0);
+
+  assert.equal(normalizeConfidencePercent(0.95), 95);
+  assert.equal(normalizeConfidencePercent(1), 100);
+  assert.equal(normalizeConfidencePercent(88), 88);
+  assert.equal(normalizeConfidencePercent('0.82'), 82);
+  assert.equal(normalizeConfidencePercent(undefined, 72), 72);
+
+  assert.equal(extractRawMissionsArray({ missionsDetected: [{ missionCode: 'M01' }] }).length, 1);
+  assert.equal(extractRawMissionsArray({ missions: [{ missionCode: 'M02' }] }).length, 1);
+  assert.equal(extractRawMissionsArray({ detectedMissions: [{ missionCode: 'M03' }] }).length, 1);
+  assert.equal(extractRawMissionsArray({}).length, 0);
+});
+
+test('hasObservedMatActivityOrChanges flags narrative contradictions when missionsDetected is empty', () => {
+  assert.equal(
+    hasObservedMatActivityOrChanges({
+      robotActionsObserved: [
+        'O robô vermelho está parado próximo à M01 e M02.',
+        'O robô branco/preto aparece na zona Leste próximo às bases M13-M15.',
+      ],
+      matZonesAudit: 'Movimentação entre Launch Oeste e bases Leste.',
+      summary: 'Robô se deslocou da zona oeste para leste.',
+    }),
+    true
+  );
+
+  assert.equal(
+    hasObservedMatActivityOrChanges({
+      robotActionsObserved: ['Nenhum movimento observado na gravação; o robô permaneceu completamente imóvel durante todo o trecho.'],
+      summary: 'Sem atividade na mesa.',
+    }),
+    false
+  );
 });
 
