@@ -1268,19 +1268,69 @@ app.post('/api/ai/gemini/generate-part', async (req: Request, res: Response): Pr
       : [];
     const rawCaptureMode = String(req.body?.captureMode || 'full_round').toLowerCase();
     const isExecutionMode = rawCaptureMode === 'execution' || rawCaptureMode === 'robot_action';
+    const passMode = String(req.body?.passMode || 'pass2_audit');
 
     const modeSystemClause = isExecutionMode
-      ? 'MODO EXECUÇÃO DO ROBÔ: compare início vs meio vs fim na mídia e pontue TODAS as missões que o robô/anexos tocaram, moveram, acionaram ou alteraram — inclusive quando o chassi do robô tapar o mecanismo na hora do impacto ou quando mãos humanas ajustarem o robô dentro da Zona de Lançamento entre saídas! NÃO inclua M10 intacta sem contato.'
-      : 'MODO ROUND COMPLETO (TAPETE INTEIRO): observe primeiro as ações em "robotActionsObserved", depois audite em "matZonesAudit" as 4 regiões do tapete (Oeste, Centro/Árvore, Leste e Bases M13-M15) e pontue TODAS as missões pontuáveis visíveis entre M01 e M15 (incluindo M10 se a aranha e o caracol estiverem intactos na posição inicial).';
+      ? 'MODO EXECUÇÃO DO ROBÔ: compare INÍCIO × MEIO × FIM na mídia e avalie SOMENTE missões que apareçam na imagem/vídeo E tenham evidência física visível de toque, movimento ou alteração pelo robô. NUNCA pontue apenas porque o robô passou perto sem comprovar alteração na peça! NÃO inclua M10 intacta sem contato e NUNCA invente missões fora do enquadramento.'
+      : 'MODO ROUND COMPLETO (TAPETE VISÍVEL): audite em "matZonesAudit" apenas as zonas visíveis na mídia (Oeste M01-M04, Centro/Árvore M05-M10, Leste M11-M12, Bases M13-M15). Avalie SOMENTE missões visivelmente identificáveis dentro do enquadramento. Só inclua M10 se os modelos da Aranha/Caramujo estiverem realmente visíveis na foto/vídeo. Se uma missão não aparece na imagem, NÃO a invente (ou marque visibility="not_visible" com score=0 se foi solicitada).';
 
     const aiClient = createServerGeminiClient(resolvedKey);
     const isGemma = rawModel.startsWith('gemma-');
 
     const buildConfig = (advanced: boolean) => {
       if (isGemma) return { temperature: 0.1 };
+      if (passMode === 'pass1_inventory') {
+        const pass1Cfg: any = {
+          temperature: 0.1,
+          systemInstruction: `Você está na ETAPA 1 (INVENTÁRIO VISUAL RESTRITO — SEM GABARITO). Liste EXCLUSIVAMENTE as missões da FLL BIOGLOW (dentre [${allowedCodesList.join(', ')}]) cujos modelos LEGO ou peças realmente APAREÇAM dentro do enquadramento desta imagem/quadros. É PROIBIDO presumir, adivinhar ou listar missões fora da câmera. Para cada missão visível, informe visibility ("visible" ou "partially_visible"), matRegion, frameIndex (0-based), boundingBox [ymin, xmin, ymax, xmax] de 0 a 1000, e initialObservation descrevendo exatamente a posição física dos objetos vistos.`,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              robotActionsObserved: { type: Type.ARRAY, items: { type: Type.STRING } },
+              matZonesAudit: { type: Type.STRING },
+              outOfFrameZones: { type: Type.ARRAY, items: { type: Type.STRING } },
+              visibleMissions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    missionCode: { type: Type.STRING },
+                    visibility: { type: Type.STRING },
+                    matRegion: { type: Type.STRING },
+                    frameIndex: { type: Type.NUMBER },
+                    boundingBox: { type: Type.ARRAY, items: { type: Type.NUMBER } },
+                    initialObservation: { type: Type.STRING },
+                  },
+                  required: ['missionCode', 'visibility', 'initialObservation'],
+                },
+              },
+              missionsDetected: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    missionCode: { type: Type.STRING },
+                    visibility: { type: Type.STRING },
+                    status: { type: Type.STRING },
+                    estimatedScore: { type: Type.NUMBER },
+                    evidenceDescription: { type: Type.STRING },
+                  },
+                },
+              },
+            },
+            required: ['robotActionsObserved', 'matZonesAudit', 'visibleMissions'],
+          },
+        };
+        if (advanced) {
+          pass1Cfg.mediaResolution = MediaResolution.MEDIA_RESOLUTION_HIGH;
+        }
+        return pass1Cfg;
+      }
+
       const cfg: any = {
         temperature: 0.1,
-        systemInstruction: `Você é o Árbitro Chefe oficial da FIRST LEGO League (Temporada BIOGLOW), rigorosamente treinado no Livro de Regras do Robot Game e na posição exata de cada modelo no tapete. ${modeSystemClause} NUNCA exija câmera lenta do pino encostando se o chassi tapou a peça ou se a peça mudou de estado — compare antes vs depois e pontue todas as missões dentro de [${allowedCodesList.join(', ')}]! Quando houver dúvida visual real (ex.: contato limite com o tapete, se já estava pontuada ou base oculta), pontue a condição provável e defina needsVerification = true com uma verificationQuestion objetiva em português e cite a regra em ruleReference. Retorne estritamente JSON válido.`,
+        systemInstruction: `Você é o Árbitro Chefe oficial da FIRST LEGO League (Temporada BIOGLOW), rigorosamente treinado no Livro de Regras oficial e nos gabaritos visuais da equipe. ${modeSystemClause} REGRA ZERO-ALUCINAÇÃO: uma missão SÓ pode receber status "completed", "partial" ou "failed" com evidência visual suficiente na mídia. Se estiver obstruída/borrada/ângulo duvidoso, use status "inconclusive" (score=0, needsVerification=true). Se NÃO aparecer no enquadramento, NÃO invente (use visibility="not_visible", status="not_visible", score=0). Códigos válidos: [${allowedCodesList.join(', ')}]. Retorne estritamente JSON válido.`,
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -1288,13 +1338,13 @@ app.post('/api/ai/gemini/generate-part', async (req: Request, res: Response): Pr
             robotActionsObserved: {
               type: Type.ARRAY,
               description:
-                'Lista cronológica do trajeto do robô/anexos e quais regiões/modelos do tapete mudaram de estado.',
+                'Lista cronológica apenas do trajeto e interações realmente observadas na mídia.',
               items: { type: Type.STRING },
             },
             matZonesAudit: {
               type: Type.STRING,
               description:
-                'Resumo antes vs depois das 4 regiões (Oeste, Centro/Árvore, Leste, Bases M13/M14/M15).',
+                'Resumo das regiões visíveis vs regiões fora do enquadramento.',
             },
             estimatedTotalScore: { type: Type.NUMBER },
             totalTimeFormatted: { type: Type.STRING },
@@ -1306,12 +1356,26 @@ app.post('/api/ai/gemini/generate-part', async (req: Request, res: Response): Pr
             missionsDetected: {
               type: Type.ARRAY,
               description:
-                'Lista completa de TODAS as missões visivelmente realizadas ou pontuadas neste trecho/mesa.',
+                'Apenas missões com evidência visual na mídia (ou not_visible se explicitamente solicitada fora de quadro).',
               items: {
                 type: Type.OBJECT,
                 properties: {
                   missionCode: { type: Type.STRING },
                   status: { type: Type.STRING },
+                  visibility: {
+                    type: Type.STRING,
+                    description: '"visible" | "partially_visible" | "not_visible"',
+                  },
+                  matRegion: { type: Type.STRING },
+                  frameIndex: {
+                    type: Type.NUMBER,
+                    description: 'Índice 0-based do quadro/foto da mídia onde o estado final aparece mais nítido.',
+                  },
+                  boundingBox: {
+                    type: Type.ARRAY,
+                    description: 'Coordenadas normalizadas [ymin, xmin, ymax, xmax] entre 0 e 1000 da região da missão.',
+                    items: { type: Type.NUMBER },
+                  },
                   estimatedScore: { type: Type.NUMBER },
                   timestampEstimate: { type: Type.STRING },
                   evidenceDescription: { type: Type.STRING },
@@ -1327,23 +1391,34 @@ app.post('/api/ai/gemini/generate-part', async (req: Request, res: Response): Pr
                   },
                   uncertainties: {
                     type: Type.ARRAY,
-                    description: 'Oclusões, dúvidas visuais ou limites difíceis de confirmar pela câmera.',
+                    description: 'Oclusões, perspectiva inclinada ou dúvidas visuais observadas.',
                     items: { type: Type.STRING },
                   },
                   referenceUsed: {
                     type: Type.STRING,
                     description: 'Referência do gabarito ou regra do livro comparada.',
                   },
+                  gabaritoComparisonNotes: {
+                    type: Type.STRING,
+                    description: 'Comparação específica de posição/altura/orientação entre a mídia e o gabarito visual.',
+                  },
+                  gabaritoComparisonStatus: {
+                    type: Type.STRING,
+                    description: '"matched_complete" | "matched_partial" | "matched_incomplete" | "uncertain" | "no_reference"',
+                  },
+                  equipmentTouching: {
+                    type: Type.BOOLEAN,
+                    description: 'True apenas se equipamento/peça do robô estiver tocando o modelo desta missão.',
+                  },
                   improvementSuggestion: {
                     type: Type.STRING,
-                    description: 'Sugestão curta e prática para melhorar o anexo/estratégia nesta missão.',
                   },
                   confidence: { type: Type.NUMBER },
                   needsVerification: { type: Type.BOOLEAN },
                   verificationQuestion: { type: Type.STRING },
                   ruleReference: { type: Type.STRING },
                 },
-                required: ['missionCode', 'status', 'estimatedScore', 'evidenceDescription'],
+                required: ['missionCode', 'status', 'visibility', 'estimatedScore', 'evidenceDescription'],
               },
             },
           },
@@ -1416,7 +1491,20 @@ app.post('/api/ai/gemini/generate-part', async (req: Request, res: Response): Pr
     if (!parsedData || typeof parsedData !== 'object') {
       throw new Error(`Modelo ${rawModel} retornou JSON inválido.`);
     }
-    if (!Array.isArray(parsedData.missionsDetected)) {
+    if (passMode === 'pass1_inventory') {
+      if (!Array.isArray(parsedData.visibleMissions)) {
+        if (Array.isArray(parsedData.missionsDetected)) {
+          parsedData.visibleMissions = parsedData.missionsDetected;
+        } else if (extractedList.length > 0) {
+          parsedData.visibleMissions = extractedList;
+        } else {
+          throw new Error(`Modelo ${rawModel} retornou JSON incompleto sem lista de missões visíveis.`);
+        }
+      }
+      if (!Array.isArray(parsedData.missionsDetected)) {
+        parsedData.missionsDetected = parsedData.visibleMissions;
+      }
+    } else if (!Array.isArray(parsedData.missionsDetected)) {
       if (extractedList.length > 0 || Array.isArray(parsedData.missions) || Array.isArray(parsedData.detectedMissions)) {
         parsedData.missionsDetected = extractedList;
       } else {
@@ -3593,8 +3681,14 @@ app.post('/api/ai/gemini/analyze-prepared-segment', async (req: Request, res: Re
       : [];
     const rawCaptureMode = String(req.body?.captureMode || 'full_round').toLowerCase();
     const isExecutionMode = rawCaptureMode === 'execution' || rawCaptureMode === 'robot_action';
+    const passMode = String(req.body?.passMode || 'pass2_audit');
     const promptText = String(req.body?.promptText || '').slice(0, 40000);
-    const rawExtraParts = Array.isArray(req.body?.extraParts) ? req.body.extraParts.slice(0, 24) : [];
+    const rawExtraParts =
+      passMode === 'pass1_inventory'
+        ? []
+        : Array.isArray(req.body?.extraParts)
+        ? req.body.extraParts.slice(0, 28)
+        : [];
 
     aiClient = createServerGeminiClient(resolvedKey);
     const isGemma = rawModel.startsWith('gemma-');
@@ -3644,7 +3738,7 @@ app.post('/api/ai/gemini/analyze-prepared-segment', async (req: Request, res: Re
 
       if (cachedInlineVideoBase64 || uploadedVideoUri) {
         parts.push({
-          text: `VÍDEO REAL DO ROUND (${formatSecShort(seg.startSec)}–${formatSecShort(seg.endSec)}): observe o deslocamento completo do robô e TODAS as mudanças no tapete e modelos LEGO entre o início e o fim:`,
+          text: `VÍDEO REAL DO ROUND (${formatSecShort(seg.startSec)}–${formatSecShort(seg.endSec)}): observe o deslocamento completo do robô e as mudanças físicas reais no tapete e modelos LEGO entre o início e o fim:`,
         });
         const videoPart: any = cachedInlineVideoBase64
           ? { inlineData: { mimeType: 'video/mp4', data: cachedInlineVideoBase64 } }
@@ -3655,7 +3749,6 @@ app.post('/api/ai/gemini/analyze-prepared-segment', async (req: Request, res: Re
         parts.push(videoPart);
       }
 
-      // Attach ALL extracted 960px chronological keyframes (so no mid-clip action or state change is ever missed!)
       seg.keyframes.forEach((kf, kIdx) => {
         const role =
           kIdx === 0
@@ -3664,7 +3757,7 @@ app.post('/api/ai/gemini/analyze-prepared-segment', async (req: Request, res: Re
             ? 'FIM DO TRECHO'
             : `MEIO ${kIdx}/${seg.keyframes.length - 2}`;
         parts.push({
-          text: `QUADRO HD ${kIdx + 1}/${seg.keyframes.length} — ${role} (${formatSecShort(kf.timestampSec)}):`,
+          text: `QUADRO HD #${kIdx} (${kIdx + 1}/${seg.keyframes.length}) — ${role} (${formatSecShort(kf.timestampSec)}):`,
         });
         parts.push({ inlineData: { mimeType: 'image/jpeg', data: kf.base64Data } });
       });
@@ -3695,19 +3788,55 @@ app.post('/api/ai/gemini/analyze-prepared-segment', async (req: Request, res: Re
     };
 
     const modeClause = isExecutionMode
-      ? 'MODO EXECUÇÃO DO ROBÔ: compare INÍCIO vs MEIO vs FIM nos quadros HD e no vídeo. Pontue TODAS as missões que o robô ou seus anexos tocaram, moveram, acionaram ou alteraram — inclusive quando o chassi do robô encobriu a alavanca durante a passagem, bastando ver o robô passar pela região E/OU a peça mudar de estado! Mãos na Zona de Lançamento (Launch) são normais entre saídas e não anulam missões fora da base. NÃO inclua M10 se o robô não tocou nela.'
-      : 'MODO ROUND COMPLETO (TAPETE INTEIRO): faça uma auditoria visual das 4 regiões do tapete (Oeste/Esquerda M01-M04, Centro/Árvore M05-M10, Leste M11-M12 e Bases M13-M15) comparando os quadros até o estado final e pontue TODAS as missões pontuáveis visíveis entre M01 e M15 (incluindo M10 se a aranha/caramujo estiverem intactos na posição inicial).';
+      ? 'MODO EXECUÇÃO DO ROBÔ: compare INÍCIO × MEIO × FIM nos quadros HD e no vídeo. Avalie SOMENTE missões que apareçam na mídia E que o robô/anexos realmente tocaram, moveram ou alteraram com mudança física comprovada. NUNCA pontue apenas porque o robô passou perto sem mudança visível da peça! NÃO inclua M10 intacta sem contato.'
+      : 'MODO ROUND COMPLETO (TAPETE VISÍVEL): faça uma auditoria visual apenas das regiões visíveis no enquadramento (Oeste M01-M04, Centro/Árvore M05-M10, Leste M11-M12, Bases M13-M15). Só inclua M10 se a aranha/caramujo estiverem realmente visíveis na câmera. Missões fora da câmera NÃO devem ser inventadas.';
 
     const buildConfig = (advanced: boolean) => {
       if (isGemma) return { temperature: 0.1 };
+      if (passMode === 'pass1_inventory') {
+        const pass1Cfg: any = {
+          temperature: 0.1,
+          systemInstruction: `Você está na ETAPA 1 (INVENTÁRIO VISUAL RESTRITO — SEM GABARITO). Assista ao vídeo e quadros HD #0..#${Math.max(0, seg.keyframes.length - 1)} e liste EXCLUSIVAMENTE as missões dentre [${allowedCodesList.join(', ')}] que REALMENTE aparecem na imagem. Proibido adivinhar missões fora do enquadramento.`,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              robotActionsObserved: { type: Type.ARRAY, items: { type: Type.STRING } },
+              matZonesAudit: { type: Type.STRING },
+              outOfFrameZones: { type: Type.ARRAY, items: { type: Type.STRING } },
+              visibleMissions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    missionCode: { type: Type.STRING },
+                    visibility: { type: Type.STRING },
+                    matRegion: { type: Type.STRING },
+                    frameIndex: { type: Type.NUMBER },
+                    boundingBox: { type: Type.ARRAY, items: { type: Type.NUMBER } },
+                    initialObservation: { type: Type.STRING },
+                  },
+                  required: ['missionCode', 'visibility', 'initialObservation'],
+                },
+              },
+            },
+            required: ['robotActionsObserved', 'matZonesAudit', 'visibleMissions'],
+          },
+        };
+        if (advanced) {
+          pass1Cfg.mediaResolution = MediaResolution.MEDIA_RESOLUTION_HIGH;
+        }
+        return pass1Cfg;
+      }
+
       const cfg: any = {
         temperature: 0.1,
-        systemInstruction: `Você é o Árbitro Chefe oficial da FIRST LEGO League (Temporada BIOGLOW), analisando o VÍDEO REAL em alta taxa de quadros + 6 quadros HD cronológicos do mesmo trecho. ${modeClause}
-REGRAS ANTI-ERRO CRÍTICAS:
-1. Em FLL, o chassi do robô quase sempre tapa o mecanismo durante o impacto. NUNCA devolva 0 pontos alegando "sem evidência visual de empurrar/puxar" se o robô mudou de posição na mesa ou passou perto da missão e as peças mudaram de estado em relação à posição inicial!
-2. Compare sempre QUADRO 1 vs QUADROS DO MEIO vs QUADRO FINAL (mudança de posição de peças, peças derrubadas/levantadas/soltas/movidas para base).
-3. Se o robô se deslocou de uma zona a outra entre os quadros, descreva o trajeto real em "robotActionsObserved" e verifique cada missão dessa rota.
-4. Se estiver em dúvida se a missão foi feita neste trecho ou já estava pontuada, ou se há contato no limite do tapete, pontue o estado visual observado e defina "needsVerification": true com "verificationQuestion" clara em vez de zerar silenciosamente.
+        systemInstruction: `Você é o Árbitro Chefe oficial da FIRST LEGO League (Temporada BIOGLOW), analisando o VÍDEO REAL + quadros HD cronológicos #0..#${Math.max(0, seg.keyframes.length - 1)} deste trecho. ${modeClause}
+REGRAS ANTI-ALUCINAÇÃO CRÍTICAS:
+1. PROIBIDO INVENTAR MISSÕES: só avalie missões com evidência visual suficiente na mídia. Se não aparece na câmera, não inclua (ou marque visibility="not_visible", status="not_visible", score=0 se solicitada).
+2. PROXIMIDADE NÃO PONTUA: passar perto de uma missão NÃO concede pontos sem evidência visual de alteração física do modelo (comparando QUADRO INICIAL vs FIM ou observando estado final claro).
+3. Se o chassi tapou parte do movimento mas a peça mudou de posição no QUADRO FINAL, pontue com base na mudança visível. Se a peça final continuar obstruída ou borrada, use status="inconclusive" (score=0, needsVerification=true).
+4. Compare obrigatoriamente com os gabaritos visuais anexos (posição, altura, orientação) e preencha gabaritoComparisonNotes, gabaritoComparisonStatus, boundingBox e frameIndex (0..${Math.max(0, seg.keyframes.length - 1)}).
 Códigos válidos: [${allowedCodesList.join(', ')}]. Retorne estritamente JSON válido.`,
         responseMimeType: 'application/json',
         responseSchema: {
@@ -3716,13 +3845,13 @@ Códigos válidos: [${allowedCodesList.join(', ')}]. Retorne estritamente JSON v
             robotActionsObserved: {
               type: Type.ARRAY,
               description:
-                'Cronologia detalhada do trajeto do robô (de onde saiu, por quais regiões/missões passou) e quais modelos mudaram do início ao fim.',
+                'Cronologia observada do trajeto do robô e alterações físicas reais nos modelos.',
               items: { type: Type.STRING },
             },
             matZonesAudit: {
               type: Type.STRING,
               description:
-                'Auditoria antes vs depois das regiões visíveis (Oeste M01-M04, Centro/Árvore M05-M10, Leste M11-M12, Bases M13-M15).',
+                'Auditoria apenas das regiões visíveis vs regiões fora do enquadramento.',
             },
             estimatedTotalScore: { type: Type.NUMBER },
             totalTimeFormatted: { type: Type.STRING },
@@ -3738,6 +3867,10 @@ Códigos válidos: [${allowedCodesList.join(', ')}]. Retorne estritamente JSON v
                 properties: {
                   missionCode: { type: Type.STRING },
                   status: { type: Type.STRING },
+                  visibility: { type: Type.STRING },
+                  matRegion: { type: Type.STRING },
+                  frameIndex: { type: Type.NUMBER },
+                  boundingBox: { type: Type.ARRAY, items: { type: Type.NUMBER } },
                   estimatedScore: { type: Type.NUMBER },
                   timestampEstimate: { type: Type.STRING },
                   evidenceDescription: { type: Type.STRING },
@@ -3760,16 +3893,24 @@ Códigos válidos: [${allowedCodesList.join(', ')}]. Retorne estritamente JSON v
                     type: Type.STRING,
                     description: 'Referência do gabarito ou regra do livro comparada.',
                   },
+                  gabaritoComparisonNotes: {
+                    type: Type.STRING,
+                  },
+                  gabaritoComparisonStatus: {
+                    type: Type.STRING,
+                  },
+                  equipmentTouching: {
+                    type: Type.BOOLEAN,
+                  },
                   improvementSuggestion: {
                     type: Type.STRING,
-                    description: 'Sugestão curta e prática para melhorar o anexo/estratégia nesta missão.',
                   },
                   confidence: { type: Type.NUMBER },
                   needsVerification: { type: Type.BOOLEAN },
                   verificationQuestion: { type: Type.STRING },
                   ruleReference: { type: Type.STRING },
                 },
-                required: ['missionCode', 'status', 'estimatedScore', 'evidenceDescription'],
+                required: ['missionCode', 'status', 'visibility', 'estimatedScore', 'evidenceDescription'],
               },
             },
           },

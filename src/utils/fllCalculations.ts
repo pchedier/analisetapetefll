@@ -87,7 +87,7 @@ export function computeDashboardStats(rounds: Round[]): DashboardStats {
 
   for (const round of rounds) {
     for (const mr of round.missionResults || []) {
-      if (mr.status !== 'not_attempted') {
+      if (mr.status !== 'not_attempted' && mr.status !== 'not_visible' && mr.status !== 'inconclusive') {
         totalAttempted++;
         if (mr.status === 'completed') {
           totalSuccessful += 1;
@@ -145,7 +145,7 @@ export function computeMissionStats(missions: Mission[], rounds: Round[]): Missi
           (mr.missionCode || '').trim().toUpperCase() === targetCode
       );
       if (result) {
-        if (result.status !== 'not_attempted') {
+        if (result.status !== 'not_attempted' && result.status !== 'not_visible' && result.status !== 'inconclusive') {
           attemptsCount++;
           if (result.status === 'completed') completedCount++;
           else if (result.status === 'partial') partialCount++;
@@ -207,7 +207,7 @@ export function computeMissionEvolutionData(
       const mr = r.missionResults?.find(
         (m) => (m.missionCode || '').trim().toUpperCase() === targetCode
       );
-      if (!mr || mr.status === 'not_attempted') {
+      if (!mr || mr.status === 'not_attempted' || mr.status === 'not_visible' || mr.status === 'inconclusive') {
         return [];
       }
       return [

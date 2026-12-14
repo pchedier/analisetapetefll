@@ -1,4 +1,19 @@
-export type MissionStatus = 'not_attempted' | 'failed' | 'partial' | 'completed' | 'inconclusive';
+export type MissionStatus =
+  | 'not_attempted'
+  | 'failed'
+  | 'partial'
+  | 'completed'
+  | 'inconclusive'
+  | 'not_visible';
+
+export type MissionVisibility = 'visible' | 'partially_visible' | 'not_visible';
+
+export type GabaritoComparisonStatus =
+  | 'matched_complete'
+  | 'matched_partial'
+  | 'matched_incomplete'
+  | 'uncertain'
+  | 'no_reference';
 
 export interface ScoringCriterion {
   id: string;
@@ -92,6 +107,10 @@ export interface RulebookMissionRule {
   commonTraps: string;
   hasEquipmentConstraint: boolean;
   interchangeableDock?: boolean;
+  validScores?: number[];
+  zeroPointConditions?: string;
+  simultaneousConditions?: string;
+  visualDifferentiation?: string;
 }
 
 export interface RulebookKnowledge {
@@ -108,6 +127,10 @@ export interface AiMissionEvidence {
   missionId?: string;
   missionCode: string;
   status: MissionStatus;
+  visibility?: MissionVisibility;
+  matRegion?: string;
+  boundingBox?: [number, number, number, number];
+  evidenceSnapshotBase64?: string;
   estimatedScore: number;
   maxScore?: number;
   confidence: number; // 0 to 100
@@ -118,6 +141,8 @@ export interface AiMissionEvidence {
   criteriaApplied?: string[];
   scoreJustification?: string;
   referenceUsed?: string;
+  gabaritoComparisonNotes?: string;
+  gabaritoComparisonStatus?: GabaritoComparisonStatus;
   improvementSuggestion?: string;
   scoreConflictResolved?: boolean;
   timestampEstimate?: string;
@@ -156,6 +181,7 @@ export interface AnalysisReportTotals {
   partialCount: number;
   failedCount: number;
   inconclusiveCount: number;
+  notVisibleCount: number;
   conflictsResolvedCount: number;
 }
 
@@ -171,6 +197,7 @@ export interface AiAnalysisResult {
   mechanismNotes: string;
   estimatedTotalScore: number;
   missionsDetected: AiMissionEvidence[];
+  notVisibleMissions?: AiMissionEvidence[];
   reportTotals?: AnalysisReportTotals;
   doubtsList?: string[];
   improvementSuggestions?: string[];

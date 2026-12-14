@@ -5,7 +5,13 @@ import {
   DEFAULT_BIOGLOW_RULEBOOK,
   DEFAULT_MAT_DOCK_CONFIG,
 } from '../data/bioglowRulebook';
-import { parseFolderRelativePath } from '../utils/folderParser';
+import {
+  buildIndexedGabaritoMap,
+  formatMissionChecklistPrompt,
+  MISSION_VISUAL_CHECKLISTS,
+  selectGabaritoReferencesForMissions,
+} from '../data/gabaritoKnowledge';
+import { classifyTierState } from '../utils/folderParser';
 import {
   AiKeySlot,
   AiSlotProvider,
@@ -15,7 +21,6 @@ import {
   detectAiProviderFromKey,
   extractRawMissionsArray,
   formatTimeMMSS,
-  hasObservedMatActivityOrChanges,
   mergeSegmentAnalyses,
   normalizeCaptureMode,
   normalizeConfidencePercent,
@@ -26,7 +31,7 @@ import {
   SanitizedMissionDetection,
   SanitizedSegmentAnalysis,
 } from '../utils/aiFailoverPlan';
-import { computeReportTotals, evaluateMissionStageB } from '../utils/bioglowScoringEngine';
+import { computeReportTotals, evaluateMissionStageB, reconcileScopedMissions } from '../utils/bioglowScoringEngine';
 import { getActiveVaultSlots } from './aiKeyVault';
 
 export const SERVER_GEMINI_KEY_TOKEN = '__SERVER__';
@@ -713,8 +718,7 @@ export async function loadStaticTeamGabarito(): Promise<{
         files,
       };
 
-      const parsed = parseFolderRelativePath(`Drive/${code}/${t?.label || tierKey}/foto.jpg`);
-      const state = parsed.isValid ? parsed.state : Number(t?.points) === 0 ? 'incompleta' : 'completa';
+      const state = classifyTierState(code, String(t?.label || tierKey), Number(t?.points) || 0);
       if (state === 'completa') ref.completaFiles.push(...files);
       else if (state === 'parcial') ref.parcialFiles.push(...files);
       else ref.incompletaFiles.push(...files);
@@ -1531,6 +1535,94 @@ async function stitchLabeledImagesIntoGrid(
   return dataUrl.split(';base64,')[1] || '';
 }
 
+async function cropEvidenceFromBase64(
+  base64Jpeg: string,
+  boundingBox?: [number, number, number, number]
+): Promise<string | undefined> {
+  if (typeof document === 'undefined' || !base64Jpeg) return undefined;
+  const cleanB64 = base64Jpeg.includes(';base64,') ? base64Jpeg.split(';base64,')[1] : base64Jpeg;
+  if (!cleanB64) return undefined;
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const iw = img.naturalWidth || img.width || 960;
+        const ih = img.naturalHeight || img.height || 540;
+        let sx = 0;
+        let sy = 0;
+        let sw = iw;
+        let sh = ih;
+        if (boundingBox && boundingBox.length === 4) {
+          const [ymin, xmin, ymax, xmax] = boundingBox;
+          const pad = 60;
+          const pymin = Math.max(0, ymin - pad);
+          const pxmin = Math.max(0, xmin - pad);
+          const pymax = Math.min(1000, ymax + pad);
+          const pxmax = Math.min(1000, xmax + pad);
+          sx = Math.floor((pxmin / 1000) * iw);
+          sy = Math.floor((pymin / 1000) * ih);
+          sw = Math.max(120, Math.ceil(((pxmax - pxmin) / 1000) * iw));
+          sh = Math.max(90, Math.ceil(((pymax - pymin) / 1000) * ih));
+          if (sx + sw > iw) sx = Math.max(0, iw - sw);
+          if (sy + sh > ih) sy = Math.max(0, ih - sh);
+        }
+        const maxOutW = 480;
+        const scale = sw > maxOutW ? maxOutW / sw : 1;
+        const dw = Math.max(160, Math.round(sw * scale));
+        const dh = Math.max(90, Math.round(sh * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = dw;
+        canvas.height = dh;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(undefined);
+          return;
+        }
+        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, dw, dh);
+        resolve(canvas.toDataURL('image/jpeg', 0.78));
+      } catch {
+        resolve(undefined);
+      }
+    };
+    img.onerror = () => resolve(undefined);
+    img.src = `data:image/jpeg;base64,${cleanB64}`;
+  });
+}
+
+async function attachVisualProofCrops(
+  sanitized: SanitizedSegmentAnalysis,
+  frameBase64List: string[],
+  pass1MetaByCode: Map<string, { frameIndex?: number; boundingBox?: [number, number, number, number]; matRegion?: string }>
+): Promise<SanitizedSegmentAnalysis> {
+  if (!frameBase64List || frameBase64List.length === 0 || sanitized.missionsDetected.length === 0) {
+    return sanitized;
+  }
+  const updated = await Promise.all(
+    sanitized.missionsDetected.map(async (m) => {
+      if (m.status === 'not_visible' || m.visibility === 'not_visible') return m;
+      const p1 = pass1MetaByCode.get(m.missionCode);
+      const chosenBox = m.boundingBox || p1?.boundingBox;
+      const rawIdx =
+        typeof m.frameIndex === 'number'
+          ? m.frameIndex
+          : typeof p1?.frameIndex === 'number'
+          ? p1.frameIndex
+          : frameBase64List.length - 1;
+      const safeIdx = Math.max(0, Math.min(frameBase64List.length - 1, Math.round(rawIdx)));
+      const sourceB64 = frameBase64List[safeIdx];
+      const cropUrl = sourceB64 ? await cropEvidenceFromBase64(sourceB64, chosenBox) : undefined;
+      return {
+        ...m,
+        matRegion: m.matRegion || p1?.matRegion,
+        boundingBox: chosenBox,
+        frameIndex: safeIdx,
+        evidenceSnapshotBase64: cropUrl || m.evidenceSnapshotBase64,
+      };
+    })
+  );
+  return { ...sanitized, missionsDetected: updated };
+}
+
 function sanitizeSegmentOutput(
   rawParsed: any,
   allowedMissions: Array<{ code: string; maxScore: number; validScores?: number[]; name?: string }>,
@@ -1545,7 +1637,7 @@ function sanitizeSegmentOutput(
 ): SanitizedSegmentAnalysis {
   const missionMap = new Map(allowedMissions.map((m) => [m.code.toUpperCase(), m]));
   const rawList = extractRawMissionsArray(rawParsed);
-  const deduped = new Map<string, SanitizedMissionDetection>();
+  const scoredCandidates = [];
 
   for (const item of rawList) {
     const code = normalizeMissionCode(item?.missionCode);
@@ -1565,19 +1657,25 @@ function sanitizeSegmentOutput(
       continue;
     }
 
-    // STAGE B — Independent Deterministic Scoring Engine calculation + conflict audit
     const scored = evaluateMissionStageB(
       {
         missionCode: code,
         status: rawStatus,
         visualState: item?.visualState,
+        visibility: item?.visibility,
+        matRegion: item?.matRegion ? String(item.matRegion) : undefined,
+        boundingBox: Array.isArray(item?.boundingBox) ? item.boundingBox : undefined,
+        frameIndex: typeof item?.frameIndex === 'number' ? item.frameIndex : undefined,
         estimatedScore: rawScore,
-        confidence: normalizeConfidencePercent(item?.confidence, hasGabarito ? 78 : 60),
+        confidence: normalizeConfidencePercent(item?.confidence, hasGabarito ? 76 : 60),
         evidenceDescription: String(item?.evidenceDescription || '').trim(),
         conditionsMet: Array.isArray(item?.conditionsMet) ? item.conditionsMet : undefined,
         conditionsNotMet: Array.isArray(item?.conditionsNotMet) ? item.conditionsNotMet : undefined,
         uncertainties: Array.isArray(item?.uncertainties) ? item.uncertainties : undefined,
         referenceUsed: item?.referenceUsed ? String(item.referenceUsed) : undefined,
+        gabaritoComparisonNotes: item?.gabaritoComparisonNotes ? String(item.gabaritoComparisonNotes) : undefined,
+        gabaritoComparisonStatus: item?.gabaritoComparisonStatus ? String(item.gabaritoComparisonStatus) : undefined,
+        equipmentTouching: item?.equipmentTouching === true,
         improvementSuggestion: item?.improvementSuggestion ? String(item.improvementSuggestion) : undefined,
         timestampEstimate: item?.timestampEstimate ? String(item.timestampEstimate) : undefined,
         needsVerification: Boolean(item?.needsVerification),
@@ -1594,39 +1692,16 @@ function sanitizeSegmentOutput(
       }
     );
 
-    const candidate: SanitizedMissionDetection = {
-      missionCode: scored.missionCode,
-      status: scored.status,
-      estimatedScore: scored.estimatedScore,
-      maxScore: scored.maxScore,
-      timestampEstimate: scored.timestampEstimate,
-      evidenceDescription: scored.evidenceDescription,
-      conditionsMet: scored.conditionsMet,
-      conditionsNotMet: scored.conditionsNotMet,
-      uncertainties: scored.uncertainties,
-      criteriaApplied: scored.criteriaApplied,
-      scoreJustification: scored.scoreJustification,
-      referenceUsed: scored.referenceUsed,
-      improvementSuggestion: scored.improvementSuggestion,
-      scoreConflictResolved: scored.scoreConflictResolved,
-      confidence: scored.confidence,
-      needsVerification: scored.needsVerification,
-      verificationQuestion: scored.verificationQuestion,
-      ruleReference: scored.ruleReference,
-    };
-
-    const prev = deduped.get(code);
-    if (
-      !prev ||
-      candidate.estimatedScore > prev.estimatedScore ||
-      (candidate.estimatedScore === prev.estimatedScore && candidate.confidence > prev.confidence)
-    ) {
-      deduped.set(code, candidate);
-    }
+    scoredCandidates.push(scored);
   }
 
-  const sanitizedMissions = Array.from(deduped.values()).sort((a, b) => a.missionCode.localeCompare(b.missionCode));
-  const computedTotalScore = sanitizedMissions.reduce((sum, m) => sum + (Number(m.estimatedScore) || 0), 0);
+  const { visibleMissions, notVisibleMissions } = reconcileScopedMissions(
+    scoredCandidates,
+    informedCodes,
+    rulebookSourceLabel
+  );
+
+  const computedTotalScore = visibleMissions.reduce((sum, m) => sum + (Number(m.estimatedScore) || 0), 0);
   const totalTimeSeconds = Math.max(0, Math.min(600, Math.round(parseScoreNumber(rawParsed?.totalTimeSeconds))));
 
   const robotActionsObserved = Array.isArray(rawParsed?.robotActionsObserved)
@@ -1640,11 +1715,12 @@ function sanitizeSegmentOutput(
     estimatedTotalScore: computedTotalScore,
     totalTimeFormatted: String(rawParsed?.totalTimeFormatted || '00:00'),
     totalTimeSeconds,
-    overallConfidence: normalizeConfidencePercent(rawParsed?.overallConfidence, hasGabarito ? 78 : 60),
+    overallConfidence: normalizeConfidencePercent(rawParsed?.overallConfidence, hasGabarito ? 76 : 60),
     summary: String(rawParsed?.summary || 'Análise concluída.'),
     trajectoryNotes: String(rawParsed?.trajectoryNotes || ''),
     mechanismNotes: String(rawParsed?.mechanismNotes || ''),
-    missionsDetected: sanitizedMissions,
+    missionsDetected: visibleMissions as SanitizedMissionDetection[],
+    notVisibleMissions: notVisibleMissions as SanitizedMissionDetection[],
     usedGabarito: hasGabarito,
     usedVideoClip: Boolean(usedVideoClip || rawParsed?.__usedVideoClip),
     trainingRulesApplied,
@@ -1881,102 +1957,44 @@ export async function analyzeMediaClientSide(params: {
       : BIOGLOW_OFFICIAL_MISSIONS;
   const allowedCodesList = activeMissions.map((m) => m.code.toUpperCase());
 
-  // Gabarito Visual Folder Integration: index ALL tiers across all available missions (completa, parcial, 0pts)
+  // Indexed Visual Gabarito Knowledge Map (ALL tiers across ALL missions)
+  const indexedGabaritoMap = buildIndexedGabaritoMap(references);
   const gabaritoIndexLabelsByCode: Record<string, string[]> = {};
-  const positiveRefs: Array<{ missionCode: string; tierLabel: string; points: number; base64: string; state: string }> = [];
-  const contrastRefs: Array<{ missionCode: string; tierLabel: string; points: number; base64: string; state: string }> = [];
-
-  for (const code of Object.keys(references).sort()) {
+  for (const [code, entries] of Array.from(indexedGabaritoMap.entries()).sort(([a], [b]) => a.localeCompare(b))) {
     if (!allowedCodesList.includes(code)) continue;
-    const item = references[code];
-    if (!item?.pointTiers) continue;
-    const labelsForCode: string[] = [];
-    const tiersSorted = Object.values(item.pointTiers).sort((a, b) => (Number(b.points) || 0) - (Number(a.points) || 0));
-
-    for (const tier of tiersSorted) {
-      const parsedState = parseFolderRelativePath(`Drive/${code}/${tier.label}/foto.jpg`);
-      const stateLabel = parsedState.isValid ? parsedState.state : Number(tier.points) === 0 ? 'incompleta' : 'completa';
-      labelsForCode.push(`${tier.label} (${tier.points} pts · ${stateLabel})`);
-      const sample = tier.files.find((f) => Boolean(f.base64));
-      if (!sample?.base64) continue;
-      const entry = {
-        missionCode: code,
-        tierLabel: tier.label,
-        points: Number(tier.points) || 0,
-        base64: sample.base64,
-        state: stateLabel,
-      };
-      if (Number(tier.points) > 0) positiveRefs.push(entry);
-      else contrastRefs.push(entry);
-    }
-
-    if (labelsForCode.length > 0) {
-      gabaritoIndexLabelsByCode[code] = labelsForCode;
-    }
+    gabaritoIndexLabelsByCode[code] = entries.map(
+      (e) => `${e.tierLabel} (${e.points} pts · ${e.state})`
+    );
   }
-
-  // Pair contrasting states (e.g. Completa + 0pts/Parcial) when focused, or diverse missions across mat
-  const priorityCodes = ['M01', 'M04', 'M06', 'M08', 'M12', 'M13'];
-  const sortRefEntries = (a: { missionCode: string }, b: { missionCode: string }) => {
-    const ia = priorityCodes.indexOf(a.missionCode);
-    const ib = priorityCodes.indexOf(b.missionCode);
-    if (ia !== -1 && ib !== -1) return ia - ib;
-    if (ia !== -1) return -1;
-    if (ib !== -1) return 1;
-    return a.missionCode.localeCompare(b.missionCode);
-  };
-  positiveRefs.sort(sortRefEntries);
-  contrastRefs.sort(sortRefEntries);
-
-  const selectedRefImages: typeof positiveRefs = [];
-  if (cleanedInformed.length > 0) {
-    // Attach contrasting complete + incomplete photos per selected mission (up to 4 total)
-    for (const p of positiveRefs) {
-      if (selectedRefImages.length >= 4) break;
-      selectedRefImages.push(p);
-      const pairZero = contrastRefs.find((z) => z.missionCode === p.missionCode);
-      if (pairZero && selectedRefImages.length < 4) selectedRefImages.push(pairZero);
-    }
-  } else {
-    // Up to 3 diverse completed references + 1 incomplete contrast reference
-    const seenMission = new Set<string>();
-    for (const p of positiveRefs) {
-      if (selectedRefImages.length >= 3) break;
-      if (seenMission.has(p.missionCode)) continue;
-      seenMission.add(p.missionCode);
-      selectedRefImages.push(p);
-    }
-    if (contrastRefs.length > 0 && selectedRefImages.length < 4) {
-      const matchingZero = contrastRefs.find((c) => seenMission.has(c.missionCode)) || contrastRefs[0];
-      selectedRefImages.push(matchingZero);
-    }
-  }
-
-  const allRefCandidates = [...positiveRefs, ...contrastRefs];
   const hasGabarito = Object.keys(gabaritoIndexLabelsByCode).length > 0;
-  const shouldAttachRefPhotos = !isVideo || normalizedMode === 'full_round' || cleanedInformed.length > 0;
-  const crispRefImages = shouldAttachRefPhotos ? selectedRefImages.slice(0, 4) : [];
-  const referenceParts: any[] = [];
-  if (hasGabarito) {
-    const indexLines = Object.entries(gabaritoIndexLabelsByCode)
-      .slice(0, 15)
-      .map(([code, tiers]) => `- ${code}: ${tiers.join(' | ')}`)
-      .join('\n');
-    referenceParts.push({
-      text: `ÍNDICE COMPLETO DOS GABARITOS DA EQUIPE (${Object.keys(gabaritoIndexLabelsByCode).length} missões indexadas):\n${indexLines}`,
-    });
 
-    for (const r of crispRefImages) {
-      let data = r.base64;
-      if (data.includes(';base64,')) {
-        data = data.split(';base64,')[1] || data;
-      }
-      referenceParts.push({
-        text: `[REFERÊNCIA GABARITO ${r.state.toUpperCase()}] ${r.missionCode} (${r.tierLabel} = ${r.points} pts):`,
+  const buildFocusedReferenceParts = (targetCodes: string[], maxImages = 8): any[] => {
+    if (!hasGabarito) return [];
+    const selected = selectGabaritoReferencesForMissions(indexedGabaritoMap, targetCodes, maxImages);
+    const partsOut: any[] = [];
+    const scopeList = targetCodes.length > 0 ? targetCodes : Object.keys(gabaritoIndexLabelsByCode);
+    const indexLines = scopeList
+      .filter((c) => gabaritoIndexLabelsByCode[c]?.length)
+      .slice(0, 15)
+      .map((c) => `- ${c}: ${gabaritoIndexLabelsByCode[c].join(' | ')}`)
+      .join('\n');
+    if (indexLines) {
+      partsOut.push({
+        text: `ÍNDICE DOS GABARITOS DA EQUIPE (${selected.length} imagens contrastantes selecionadas):\n${indexLines}`,
       });
-      referenceParts.push({ inlineData: { mimeType: 'image/jpeg', data } });
     }
-  }
+    for (const r of selected) {
+      const data = r.base64.includes(';base64,') ? r.base64.split(';base64,')[1] || r.base64 : r.base64;
+      partsOut.push({
+        text: `[GABARITO OFICIAL ${r.state.toUpperCase()}] ${r.missionCode} (${r.tierLabel} = ${r.points} pts) — compare posição, altura e encaixe com a mídia do usuário:`,
+      });
+      partsOut.push({ inlineData: { mimeType: 'image/jpeg', data } });
+    }
+    return partsOut;
+  };
+
+  // Fallback general references (only used when Pass 1 did not run or failed cleanly)
+  const referenceParts = buildFocusedReferenceParts(cleanedInformed, 6);
 
   // Training corrections learned by the team
   const relevantTraining = trainingExamples
@@ -2008,21 +2026,21 @@ export async function analyzeMediaClientSide(params: {
   const modeInstruction =
     normalizedMode === 'execution'
       ? `MODO EXECUÇÃO DO ROBÔ (COMPARAR INÍCIO × MEIO × FIM — SOMENTE O QUE O ROBÔ TOCOU/MOVEU):
-1. Observe primeiro em "robotActionsObserved" todo o trajeto do robô/anexos entre os quadros e no vídeo (inclusive de qual zona saiu e por quais modelos passou).
-2. REGRA DE CHASSI & ZONA DE LANÇAMENTO: Mãos da equipe dentro da Zona de Lançamento (Launch) ajustando anexos ou trocando o robô são NORMAIS entre saídas; nunca anulam ações fora da base. Se o chassi do robô tapar a peça enquanto passa por uma missão e a peça aparecer movida/pontuada depois, PODE e DEVE pontuar!
-3. Pontue TODAS as missões em que o robô passou pela região e/ou peças saíram da posição inicial (se tentou e falhou, registre com status "failed" e 0 pts; se houver dúvida de timing/toque, pontue e marque needsVerification = true).
-4. NÃO marque M10 (Aranha/Caracol intactos) se o robô não tocou nela.`
-      : `MODO ROUND COMPLETO (ANALISAR O TAPETE TODO — M01 A M15):
-1. Observe primeiro em "robotActionsObserved" tudo o que o robô fez do início ao fim.
-2. Audite em "matZonesAudit" as 4 regiões do tapete (Oeste/Esquerda, Centro/Árvore, Leste/Direita e Bases Intercambiáveis M13/M14/M15).
-3. Liste em "missionsDetected" TODAS as missões visivelmente pontuadas no estado final da mesa (incluindo M10 — Aranha + Caracol = 20 pts se intactos no centro). NÃO pare nas primeiras 1 ou 2 missões e NÃO zere em silêncio!`;
+1. Observe primeiro em "robotActionsObserved" o trajeto real do robô/anexos e quais peças mudaram fisicamente de posição.
+2. REGRA DE CHASSI & ZONA DE LANÇAMENTO: Mãos na Zona de Lançamento (Launch) são normais entre saídas. Se o chassi tapou o momento do impacto mas a peça mudou claramente de posição nos quadros seguintes, pontue pela mudança física comprovada.
+3. PROXIMIDADE NÃO PONTUA: NUNCA dê pontos apenas porque o robô passou perto de uma missão sem evidência de alteração física da peça!
+4. NÃO invente missões fora do enquadramento e NÃO marque M10 intacta sem contato.`
+      : `MODO ROUND COMPLETO (TAPETE VISÍVEL — SEM ALUCINAR MISSÕES FORA DE QUADRO):
+1. Observe primeiro em "robotActionsObserved" tudo o que o robô executou ou o estado estático visível.
+2. Audite em "matZonesAudit" quais regiões aparecem (Oeste, Centro/Árvore, Leste, Bases M13-M15) e quais ficaram fora da câmera.
+3. Avalie em "missionsDetected" SOMENTE as missões que possuem evidência visual suficiente nesta mídia (inclua M10 somente se Aranha/Caramujo aparecerem visivelmente na imagem). Se não aparece na câmera, NÃO invente (ou devolva visibility="not_visible" com 0 pts se solicitada).`;
 
   const scopeInstruction =
     cleanedInformed.length > 0
-      ? `ESCOPO INFORMADO PELO OPERADOR: Avalie EXCLUSIVAMENTE [${cleanedInformed.join(', ')}].`
+      ? `ESCOPO INFORMADO PELO OPERADOR: Avalie EXCLUSIVAMENTE [${cleanedInformed.join(', ')}]. Para qualquer uma que NÃO esteja visível no enquadramento, marque status="not_visible", visibility="not_visible", estimatedScore=0.`
       : normalizedMode === 'execution'
-      ? `ESCOPO AUTOMÁTICO (EXECUÇÃO): detecte TODAS as missões tocadas, movidas ou alteradas pelo robô entre M01 e M15.`
-      : `ESCOPO AUTOMÁTICO (ROUND COMPLETO): detecte TODAS as missões pontuadas no tapete inteiro entre M01 e M15 (sem omitir missões visíveis).`;
+      ? `ESCOPO AUTOMÁTICO (EXECUÇÃO): avalie apenas missões visíveis entre M01 e M15 que tenham mudança física comprovada pelo robô.`
+      : `ESCOPO AUTOMÁTICO (ROUND COMPLETO): avalie apenas missões entre M01 e M15 que estejam visivelmente presentes na mídia (proibido inventar missões fora de quadro).`;
 
   const compactGuide = activeMissions
     .map(
@@ -2043,8 +2061,8 @@ export async function analyzeMediaClientSide(params: {
   const JSON_SCHEMA_HINT = `
 RESPONDA ESTRITAMENTE COM UM ÚNICO OBJETO JSON VÁLIDO (sem markdown) neste formato:
 {
-  "robotActionsObserved": ["trajeto e ação 1 observada no tapete/vídeo", "ação 2..."],
-  "matZonesAudit": "Oeste: ... | Centro/Árvore: ... | Leste: ... | Bases M13-M15: ...",
+  "robotActionsObserved": ["trajeto e alteração física 1 observada"],
+  "matZonesAudit": "Visível: ... | Fora do enquadramento: ...",
   "estimatedTotalScore": number,
   "totalTimeFormatted": "MM:SS",
   "totalTimeSeconds": number,
@@ -2055,15 +2073,22 @@ RESPONDA ESTRITAMENTE COM UM ÚNICO OBJETO JSON VÁLIDO (sem markdown) neste for
   "missionsDetected": [
     {
       "missionCode": "M01",
-      "status": "completed" | "partial" | "failed" | "inconclusive",
+      "status": "completed" | "partial" | "failed" | "inconclusive" | "not_visible",
+      "visibility": "visible" | "partially_visible" | "not_visible",
+      "matRegion": "Oeste | Centro | Leste | Base M13-M15",
+      "frameIndex": number (índice 0-based do quadro/foto onde a missão aparece melhor),
+      "boundingBox": [ymin, xmin, ymax, xmax] (0 a 1000),
       "estimatedScore": number,
       "timestampEstimate": "00:12",
-      "evidenceDescription": "evidência objetiva vista",
+      "evidenceDescription": "descrição objetiva da posição física dos objetos vista na mídia",
       "conditionsMet": ["condição cumprida 1"],
       "conditionsNotMet": ["condição não cumprida se houver"],
-      "uncertainties": ["dúvida visual ou oclusão se houver"],
-      "referenceUsed": "referência do gabarito ou regra comparada",
-      "improvementSuggestion": "dica prática para o robô nesta missão",
+      "uncertainties": ["oclusão ou dúvida visual se houver"],
+      "referenceUsed": "gabarito comparado ou regra do PDF",
+      "gabaritoComparisonNotes": "diferença ou semelhança exata (altura/posição/encaixe) vs gabarito",
+      "gabaritoComparisonStatus": "matched_complete" | "matched_partial" | "matched_incomplete" | "uncertain" | "no_reference",
+      "equipmentTouching": boolean,
+      "improvementSuggestion": "dica prática para o robô",
       "confidence": number (0 a 100),
       "needsVerification": boolean,
       "verificationQuestion": "pergunta curta se needsVerification=true",
@@ -2072,22 +2097,73 @@ RESPONDA ESTRITAMENTE COM UM ÚNICO OBJETO JSON VÁLIDO (sem markdown) neste for
   ]
 }`;
 
-  const buildPrompt = (segmentNote = '', alreadyDetectedSummary = '') => `
-Árbitro oficial FIRST LEGO League (Temporada BIOGLOW).
-${segmentNote ? `TRECHO / MÍDIA ANALISADA: ${segmentNote}\n` : ''}${alreadyDetectedSummary ? `CONTEXTO PRESERVADO DAS PARTES ANTERIORES (NÃO PERDER MISSÕES JÁ CONFIRMADAS — FOQUE EM COMPLETAR COM AS NOVAS OU MELHORAR EVIDÊNCIAS):\n${alreadyDetectedSummary}\n\n` : ''}${modeInstruction}
+  const PASS1_JSON_HINT = `
+RESPONDA ESTRITAMENTE COM UM ÚNICO OBJETO JSON VÁLIDO (sem markdown):
+{
+  "robotActionsObserved": ["movimento/ação física real vista na mídia"],
+  "matZonesAudit": "Regiões visíveis na imagem vs fora do enquadramento",
+  "outOfFrameZones": ["região fora da câmera"],
+  "visibleMissions": [
+    {
+      "missionCode": "M01",
+      "visibility": "visible" | "partially_visible",
+      "matRegion": "Oeste | Centro | Leste | Base M13-M15",
+      "frameIndex": number,
+      "boundingBox": [ymin, xmin, ymax, xmax],
+      "initialObservation": "posição e estado físico observado nesta missão"
+    }
+  ]
+}`;
+
+  const pass1ObjectSignatures = activeMissions
+    .map((m) => {
+      const code = m.code.toUpperCase();
+      const spec = MISSION_VISUAL_CHECKLISTS[code];
+      return spec ? `- ${code}: ${spec.keyObjects}` : `- ${code}: ${m.name}`;
+    })
+    .join('\n');
+
+  const buildPass1Prompt = (segmentNote = '') => `
+ETAPA 1 — INVENTÁRIO VISUAL RESTRITO (SEM GABARITOS ANEXOS).
+${segmentNote ? `MÍDIA: ${segmentNote}\n` : ''}Códigos possíveis: [${allowedCodesList.join(', ')}].
+GUIA RÁPIDO DE IDENTIFICAÇÃO DE PEÇAS (não invente missões fora do quadro!):
+${pass1ObjectSignatures}
+TAREFA:
+1. Observe SOMENTE as fotos/quadros da mídia do usuário (0..N-1).
+2. Liste em "visibleMissions" APENAS as missões cujos modelos LEGO físicos realmente aparecem dentro do enquadramento (mesmo parcialmente).
+3. É ESTRITAMENTE PROIBIDO inventar ou supor missões que estão fora da imagem. Se a foto não mostra o tapete da FLL ou não mostra nenhuma missão, devolva "visibleMissions": [].
+4. Informe frameIndex (0-based), boundingBox [ymin, xmin, ymax, xmax] entre 0 e 1000, matRegion e initialObservation objetiva.
+${PASS1_JSON_HINT}
+`;
+
+  const buildPrompt = (segmentNote = '', alreadyDetectedSummary = '', focusedCodes: string[] = []) => {
+    const checklistTxt = formatMissionChecklistPrompt(focusedCodes.length > 0 ? focusedCodes : allowedCodesList);
+    return `
+Árbitro oficial FIRST LEGO League (Temporada BIOGLOW) — ETAPA 2 (AUDITORIA COM GABARITO & LIVRO DE REGRAS).
+${segmentNote ? `TRECHO / MÍDIA ANALISADA: ${segmentNote}\n` : ''}${alreadyDetectedSummary ? `CONTEXTO PRESERVADO DAS PARTES ANTERIORES (não duplicar pontuação):\n${alreadyDetectedSummary}\n\n` : ''}${focusedCodes.length > 0 ? `MISSÕES IDENTIFICADAS NA ETAPA 1 COMO VISÍVEIS NO ENQUADRAMENTO: [${focusedCodes.join(', ')}] (não invente outras fora deste enquadramento!).\n` : ''}${modeInstruction}
 ${scopeInstruction}
-${hasGabarito ? `GABARITO ATIVO (${allRefCandidates.length} referências): compare apenas o estado de pontuação com os exemplos anexos.` : 'Avalie estritamente pelo Livro de Regras oficial e Mapa de Posições abaixo.'}
+
+FLUXO OBRIGATÓRIO DE 6 ETAPAS POR MISSÃO:
+1) Identificação visual: confirme se a missão está realmente no enquadramento (visibility).
+2) Localização: registre matRegion, frameIndex e boundingBox [ymin, xmin, ymax, xmax].
+3) Comparação com Gabarito: compare posição, altura, orientação, peças levantadas/abaixadas/soltas/encaixadas contra os gabaritos anexos considerando perspectiva e iluminação, e preencha "gabaritoComparisonNotes" e "gabaritoComparisonStatus".
+4) Regra PDF BIOGLOW: aplique literalmente as condições, bônus, pré-requisitos e restrição de equipamento ("equipmentTouching").
+5) Validação anti-erro: proximidade sem mudança física NÃO pontua; obstrução real => status "inconclusive" (score=0, needsVerification=true); fora do quadro => "not_visible" (0 pts) ou omitida.
+6) Resultado estruturado com conditionsMet, conditionsNotMet e uncertainties.
+
+${hasGabarito ? `GABARITOS ATIVOS: compare com precisão contra as imagens de referência anexas (COMPLETA × PARCIAL × 0 PONTOS).` : 'Avalie estritamente pelo Livro de Regras oficial abaixo.'}
+${checklistTxt ? `\nCHECKLIST VISUAL ESPECÍFICO DAS MISSÕES EM FOCO:\n${checklistTxt}\n` : ''}
 ${trainingPromptSection}
 ${rulebookRefereeSection}
 VALORES VÁLIDOS DE PONTUAÇÃO:
 ${compactGuide}
 `;
+  };
 
   const buildSlimPrompt = (segmentNote = '', alreadyDetectedSummary = '') => `
-Árbitro FLL BIOGLOW (${normalizedMode === 'execution' ? 'EXECUÇÃO: compare antes × depois e pontue tudo que o robô moveu/alterou, mesmo se o chassi tapou a alavanca' : 'ROUND COMPLETO: tapete inteiro M01–M15 + M10 intacta'}).
+Árbitro FLL BIOGLOW (${normalizedMode === 'execution' ? 'EXECUÇÃO: pontue somente missões visíveis com alteração física real pelo robô' : 'ROUND COMPLETO: pontue somente missões visíveis no tapete, sem inventar off-frame'}).
 ${segmentNote ? `MÍDIA: ${segmentNote}\n` : ''}${alreadyDetectedSummary ? `JÁ DETECTADAS ANTES: ${alreadyDetectedSummary}\n` : ''}${scopeInstruction}
 Bases: M13=${effectiveDockConfig.m13}, M14=${effectiveDockConfig.m14}, M15=${effectiveDockConfig.m15}.
-Mãos na Zona de Lançamento são normais entre saídas; compare Quadro Inicial × Quadros do Meio × Quadro Final para listar o trajeto em "robotActionsObserved" e as missões pontuadas.
 ${trainingPromptSection}
 REGRAS & PONTOS:
 ${compactGuide}
@@ -2210,11 +2286,14 @@ ${compactGuide}
     skipReferences: boolean,
     ultraSlim = false,
     slimPromptText?: string,
-    preparedVideo?: { sessionId: string; segmentIndex: number; hasVideoClip: boolean }
+    preparedVideo?: { sessionId: string; segmentIndex: number; hasVideoClip: boolean },
+    customRefParts?: any[],
+    passMode: 'pass1_inventory' | 'pass2_audit' = 'pass2_audit'
   ): Promise<any> => {
     const isGemma = candidate.model.startsWith('gemma-');
     const useSlimNow = ultraSlim;
-    const compactRefs = skipReferences || useSlimNow ? [] : referenceParts;
+    const activeRefSource = customRefParts !== undefined ? customRefParts : referenceParts;
+    const compactRefs = skipReferences || useSlimNow ? [] : activeRefSource;
     const compactTrain = skipReferences || useSlimNow ? [] : trainingParts;
     const activePrompt = useSlimNow && slimPromptText ? slimPromptText : promptText;
     const usesServerKeyOnly = !candidate.apiKey || candidate.apiKey === SERVER_GEMINI_KEY_TOKEN;
@@ -2225,7 +2304,6 @@ ${compactGuide}
     const timer = window.setTimeout(() => ctrl.abort(), 75000);
 
     try {
-      // If running on static host without active Express server, bypass ./api/* POST completely (eliminates HTTP 405!)
       if (!health.hasServer) {
         const directMedia = useSlimNow ? await packMediaPartsUltraSlim(mediaParts) : mediaParts;
         const directParts = [
@@ -2241,7 +2319,6 @@ ${compactGuide}
         return parsed;
       }
 
-      // VIDEO-NATIVE GEMINI PATH: sends REAL H.264 MP4 clip + Start/End HD frames (never blurry tile collages!)
       if (preparedVideo && preparedVideo.sessionId && !useSlimNow && !isGemma) {
         const res = await fetch('./api/ai/gemini/analyze-prepared-segment', {
           method: 'POST',
@@ -2255,13 +2332,13 @@ ${compactGuide}
             apiKey: usesServerKeyOnly ? undefined : candidate.apiKey,
             allowedCodesList,
             captureMode: normalizedMode,
+            passMode,
             promptText: activePrompt,
-            extraParts: [...compactRefs, ...compactTrain],
+            extraParts: passMode === 'pass1_inventory' ? [] : [...compactRefs, ...compactTrain],
           }),
         });
         const ctype = (res.headers.get('content-type') || '').toLowerCase();
         if ((res.status === 405 || res.status === 404 || !ctype.includes('application/json')) && !usesServerKeyOnly) {
-          // Graceful static fallback if route returned 405/HTML: use keyframes + direct Gemini REST
           const directParts = [{ text: 'MÍDIA REAL DO ROUND:' }, ...mediaParts, ...compactRefs, ...compactTrain];
           const parsed = await callGeminiDirectBrowser(candidate.model, candidate.apiKey, directParts, activePrompt, ctrl.signal);
           window.clearTimeout(timer);
@@ -2289,7 +2366,7 @@ ${compactGuide}
           ...partsList,
           {
             text: isGemma
-              ? `Árbitro FLL BIOGLOW. Códigos permitidos: [${allowedCodesList.join(', ')}].\n${promptStr}\n${JSON_SCHEMA_HINT}`
+              ? `Árbitro FLL BIOGLOW. Códigos permitidos: [${allowedCodesList.join(', ')}].\n${promptStr}\n${passMode === 'pass1_inventory' ? PASS1_JSON_HINT : JSON_SCHEMA_HINT}`
               : promptStr,
           },
         ];
@@ -2299,17 +2376,18 @@ ${compactGuide}
           apiKey: usesServerKeyOnly ? undefined : candidate.apiKey,
           allowedCodesList,
           captureMode: normalizedMode,
+          passMode,
           parts: multimodalParts,
         });
       };
 
       let finalMediaPartsForSend = [
-        { text: 'MÍDIA REAL DO ROUND (analise primeiro cada movimento e mudança no tapete acima):' },
+        { text: 'MÍDIA REAL DO ROUND (analise primeiro os quadros da mídia do usuário):' },
         ...activeMedia,
         ...([...compactRefs, ...compactTrain].length > 0
           ? [
               {
-                text: 'REFERÊNCIAS DE APOIO / GABARITO (EXEMPLOS ESTÁTICOS — NÃO CONFUNDIR COM O VÍDEO ACIMA):',
+                text: 'REFERÊNCIAS DE APOIO / GABARITO (EXEMPLOS ESTÁTICOS — USE APENAS PARA COMPARAR ESTADO FÍSICO DAS MISSÕES VISÍVEIS):',
               },
               ...compactRefs,
               ...compactTrain,
@@ -2366,7 +2444,9 @@ ${compactGuide}
     promptText: string,
     skipReferences: boolean,
     ultraSlim = false,
-    slimPromptText?: string
+    slimPromptText?: string,
+    customRefParts?: any[],
+    passMode: 'pass1_inventory' | 'pass2_audit' = 'pass2_audit'
   ): Promise<any> => {
     const endpoint =
       candidate.provider === 'groq'
@@ -2374,17 +2454,18 @@ ${compactGuide}
         : 'https://openrouter.ai/api/v1/chat/completions';
 
     const buildOpenAiBody = async (slimMode: boolean) => {
-      const maxRefImgs = skipReferences || slimMode ? 0 : candidate.provider === 'groq' ? 0 : 1;
+      const maxRefImgs = skipReferences || slimMode ? 0 : candidate.provider === 'groq' ? 0 : 2;
       let refAdded = 0;
+      const activeRefSource = customRefParts !== undefined ? customRefParts : referenceParts;
       const rawItems: any[] = [
         {
           type: 'text',
-          text: `Você é um árbitro rigoroso da FLL (BIOGLOW). Modo: ${normalizedMode === 'execution' ? 'EXECUÇÃO' : 'ROUND COMPLETO'}. Códigos permitidos: [${allowedCodesList.join(', ')}].\n${JSON_SCHEMA_HINT}`,
+          text: `Você é um árbitro rigoroso da FLL (BIOGLOW). Modo: ${normalizedMode === 'execution' ? 'EXECUÇÃO' : 'ROUND COMPLETO'}. Códigos permitidos: [${allowedCodesList.join(', ')}].\n${passMode === 'pass1_inventory' ? PASS1_JSON_HINT : JSON_SCHEMA_HINT}`,
         },
       ];
 
       if (!skipReferences && !slimMode) {
-        for (const p of [...referenceParts, ...trainingParts]) {
+        for (const p of [...activeRefSource, ...trainingParts]) {
           if (p?.text) {
             if (refAdded < maxRefImgs || String(p.text).startsWith('[EXEMPLO')) {
               rawItems.push({ type: 'text', text: p.text });
@@ -2414,7 +2495,6 @@ ${compactGuide}
         }
       }
 
-      // Never drop start frames or extra photos on Groq — stitch into a single labeled high-res grid if >3 images
       if (candidate.provider === 'groq' && mediaImageEntries.length > 3) {
         const combinedB64 = await stitchLabeledImagesIntoGrid(mediaImageEntries, 2, 540, 0.72);
         rawItems.push({
@@ -2518,6 +2598,12 @@ ${compactGuide}
       }
       const rawText = String(data?.choices?.[0]?.message?.content || '');
       const parsed = extractJsonObjectFromText(rawText);
+      if (passMode === 'pass1_inventory') {
+        if (!parsed || typeof parsed !== 'object' || (!Array.isArray(parsed.visibleMissions) && !Array.isArray(parsed.missionsDetected))) {
+          throw new Error(`Modelo ${candidate.model} não retornou inventário visual.`);
+        }
+        return parsed;
+      }
       const list = extractRawMissionsArray(parsed);
       if (!parsed || typeof parsed !== 'object' || (list.length === 0 && !Array.isArray(parsed.missionsDetected) && !Array.isArray(parsed.missions))) {
         throw new Error(`Modelo ${candidate.model} retornou resposta incompleta sem missões.`);
@@ -2534,8 +2620,126 @@ ${compactGuide}
   };
 
   /**
+   * ETAPA 1 (Visual Inventory — NO Gabarito photos attached) + ETAPA 2 (Focused Gabarito Comparison + 6-Step Audit)
+   */
+  const runPass1VisualInventory = async (
+    mediaPartsOrLoader: any[] | (() => Promise<any[]>),
+    segmentNote: string,
+    progressPct: number,
+    stepTitle: string,
+    telemetryBase: AnalysisTelemetry,
+    preparedVideo?: { sessionId: string; segmentIndex: number; hasVideoClip: boolean }
+  ): Promise<{
+    succeeded: boolean;
+    visibleCodes: string[];
+    metaByCode: Map<string, { frameIndex?: number; boundingBox?: [number, number, number, number]; matRegion?: string }>;
+    outOfFrameZones: string[];
+    summary: string;
+    matZonesAudit: string;
+    robotActionsObserved: string[];
+    candidate?: RouteCandidate;
+  }> => {
+    const emptyResult = {
+      succeeded: false,
+      visibleCodes: [] as string[],
+      metaByCode: new Map<string, { frameIndex?: number; boundingBox?: [number, number, number, number]; matRegion?: string }>(),
+      outOfFrameZones: [] as string[],
+      summary: '',
+      matZonesAudit: '',
+      robotActionsObserved: [] as string[],
+    };
+
+    const queue = buildFailoverRouteQueue({
+      slots: activeSlots,
+      modelsBySlotId,
+      stickyRouteKey,
+      isCooledDown,
+    });
+    if (queue.length === 0) return emptyResult;
+
+    const pass1Prompt = buildPass1Prompt(segmentNote);
+    let resolvedParts: any[] | null = Array.isArray(mediaPartsOrLoader) ? mediaPartsOrLoader : null;
+
+    for (let i = 0; i < Math.min(2, queue.length); i++) {
+      if (signal?.aborted) throw new Error('ABORTED');
+      const cand = queue[i];
+      onProgress(
+        Math.min(92, progressPct),
+        `${stepTitle} · Etapa 1 (Inventário visual sem gabarito · ${cand.model})...`,
+        {
+          ...telemetryBase,
+          activeSlotId: cand.slotId,
+          activeProvider: cand.provider,
+          activeModel: cand.model,
+        }
+      );
+      try {
+        const canUseClip =
+          health.hasServer &&
+          cand.provider === 'gemini' &&
+          Boolean(preparedVideo?.sessionId) &&
+          !cand.model.startsWith('gemma-');
+        let parsed: any;
+        if (canUseClip) {
+          parsed = await executeGeminiCandidate(cand, [], pass1Prompt, true, false, undefined, preparedVideo, [], 'pass1_inventory');
+        } else {
+          if (!resolvedParts) {
+            resolvedParts = typeof mediaPartsOrLoader === 'function' ? await mediaPartsOrLoader() : [];
+          }
+          parsed =
+            cand.provider === 'gemini'
+              ? await executeGeminiCandidate(cand, resolvedParts, pass1Prompt, true, false, undefined, preparedVideo, [], 'pass1_inventory')
+              : await executeOpenAiCompatibleCandidate(cand, resolvedParts, pass1Prompt, true, false, undefined, [], 'pass1_inventory');
+        }
+
+        const rawVisible = Array.isArray(parsed?.visibleMissions)
+          ? parsed.visibleMissions
+          : extractRawMissionsArray(parsed);
+        const visibleSet = new Set<string>();
+        const metaByCode = new Map<string, { frameIndex?: number; boundingBox?: [number, number, number, number]; matRegion?: string }>();
+        for (const item of rawVisible) {
+          const code = normalizeMissionCode(item?.missionCode);
+          if (!allowedCodesList.includes(code)) continue;
+          const vis = String(item?.visibility || 'visible').toLowerCase();
+          if (vis === 'not_visible' || vis === 'nao_visivel') continue;
+          visibleSet.add(code);
+          let box: [number, number, number, number] | undefined;
+          if (Array.isArray(item?.boundingBox) && item.boundingBox.length === 4) {
+            const nums = item.boundingBox.map((n: any) => Number(n));
+            if (nums.every((n: number) => Number.isFinite(n))) {
+              box = [nums[0], nums[1], nums[2], nums[3]];
+            }
+          }
+          metaByCode.set(code, {
+            frameIndex: typeof item?.frameIndex === 'number' ? item.frameIndex : undefined,
+            boundingBox: box,
+            matRegion: item?.matRegion ? String(item.matRegion) : undefined,
+          });
+        }
+        stickyRouteKey = cand.routeKey;
+        return {
+          succeeded: true,
+          visibleCodes: Array.from(visibleSet).sort(),
+          metaByCode,
+          outOfFrameZones: Array.isArray(parsed?.outOfFrameZones) ? parsed.outOfFrameZones.map(String) : [],
+          summary: String(parsed?.matZonesAudit || ''),
+          matZonesAudit: String(parsed?.matZonesAudit || ''),
+          robotActionsObserved: Array.isArray(parsed?.robotActionsObserved) ? parsed.robotActionsObserved.map(String) : [],
+          candidate: cand,
+        };
+      } catch (err: any) {
+        if (signal?.aborted || String(err?.message || '') === 'ABORTED') throw new Error('ABORTED');
+        markRouteCooldown(cand.routeKey, err);
+      }
+    }
+
+    return emptyResult;
+  };
+
+  /**
    * Walks the entire multi-key + multi-model failover queue for ONE segment or image.
-   * Includes a Zero-Mission Consistency Rescue Audit so no AI returns 0 pts while reporting robot movement!
+   * Performs genuine contradiction audit ONLY when AI reports positive conditionsMet with 0 pts,
+   * without forcing off-frame/zero rounds into fake scores.
    */
   const executeWithZeroLossFailover = async (
     mediaPartsOrLoader: any[] | (() => Promise<any[]>),
@@ -2545,7 +2749,9 @@ ${compactGuide}
     telemetryBase: AnalysisTelemetry,
     skipReferences = false,
     slimPromptText?: string,
-    preparedVideo?: { sessionId: string; segmentIndex: number; hasVideoClip: boolean }
+    preparedVideo?: { sessionId: string; segmentIndex: number; hasVideoClip: boolean },
+    focusedRefParts?: any[],
+    expectedVisibleCount = 0
   ): Promise<{ parsedData: any; candidate: RouteCandidate }> => {
     let queue = buildFailoverRouteQueue({
       slots: activeSlots,
@@ -2589,15 +2795,15 @@ ${compactGuide}
         !ultraSlim &&
         !cand.model.startsWith('gemma-');
       if (canUsePreparedServerClip) {
-        return executeGeminiCandidate(cand, [], pText, skipRefs, ultraSlim, slimPromptText, preparedVideo);
+        return executeGeminiCandidate(cand, [], pText, skipRefs, ultraSlim, slimPromptText, preparedVideo, focusedRefParts, 'pass2_audit');
       }
       const mParts = await resolveMediaParts();
       return cand.provider === 'gemini'
-        ? executeGeminiCandidate(cand, mParts, pText, skipRefs, ultraSlim, slimPromptText, preparedVideo)
-        : executeOpenAiCompatibleCandidate(cand, mParts, pText, skipRefs, ultraSlim, slimPromptText);
+        ? executeGeminiCandidate(cand, mParts, pText, skipRefs, ultraSlim, slimPromptText, preparedVideo, focusedRefParts, 'pass2_audit')
+        : executeOpenAiCompatibleCandidate(cand, mParts, pText, skipRefs, ultraSlim, slimPromptText, focusedRefParts, 'pass2_audit');
     };
 
-    const runZeroMissionRescueIfNeeded = async (
+    const runConsistencyAuditIfNeeded = async (
       cand: RouteCandidate,
       initialParsed: any
     ): Promise<{ parsedData: any; shouldTryNextRoute: boolean }> => {
@@ -2606,30 +2812,20 @@ ${compactGuide}
         const code = normalizeMissionCode(m?.missionCode);
         return allowedCodesList.includes(code);
       });
-      const positiveScoreCount = validDetected.filter((m) => parseScoreNumber(m?.estimatedScore) > 0).length;
-      const hasActivity = hasObservedMatActivityOrChanges(initialParsed);
-      const isSuspiciousZero =
-        (validDetected.length === 0 && (normalizedMode === 'full_round' || hasActivity)) ||
-        (positiveScoreCount === 0 && hasActivity);
 
-      if (!isSuspiciousZero) {
+      // Contradiction 1: Stage A reported concrete conditionsMet yet scored 0, or Pass 1 saw visible missions but Stage 2 dropped all of them
+      const hasConditionScoreContradiction = validDetected.some(
+        (m) => Array.isArray(m?.conditionsMet) && m.conditionsMet.length > 0 && parseScoreNumber(m?.estimatedScore) === 0
+      );
+      const droppedPass1Visible = expectedVisibleCount > 0 && validDetected.length === 0;
+
+      if (!hasConditionScoreContradiction && !droppedPass1Visible) {
         return { parsedData: initialParsed, shouldTryNextRoute: false };
       }
 
-      // Run ONE targeted Consistency Rescue Re-Audit quoting what the model itself observed
-      const observedExcerpt = [
-        ...(Array.isArray(initialParsed?.robotActionsObserved) ? initialParsed.robotActionsObserved : []),
-        initialParsed?.matZonesAudit,
-        initialParsed?.summary,
-      ]
-        .map((x) => String(x || '').trim())
-        .filter(Boolean)
-        .join(' | ')
-        .slice(0, 700);
-
       onProgress(
         Math.min(95, progressPct + 4),
-        `${stepTitle} · Auditoria dupla anti-zero (${cand.model})...`,
+        `${stepTitle} · Auditoria de coerência (${cand.model})...`,
         {
           ...telemetryBase,
           activeSlotId: cand.slotId,
@@ -2640,31 +2836,26 @@ ${compactGuide}
 
       const rescuePrompt = `${promptText}
 
-AUDITORIA DE CONSISTÊNCIA OBRIGATÓRIA (2ª VERIFICAÇÃO):
-Na análise anterior você relatou: "${observedExcerpt || 'movimento / leitura do tapete'}", porém retornou 0 pontos ou lista de missões vazia!
-REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
-1. Em FLL, quando o chassi do robô passa perto de uma missão e tapa o encaixe, ou quando dois robôs saem em momentos diferentes, compare o QUADRO INICIAL vs QUADROS DO MEIO vs QUADRO FINAL para ver que peças mudaram de lugar!
-2. Mesmo que uma tentativa tenha falhado parcialmente ou o contato exato no tapete esteja duvidoso pela câmera, NÃO zere em silêncio: liste as missões com a pontuação provável e defina "needsVerification": true (ou status "failed" e 0 pts se realmente não pontuou).
-3. ${
-        normalizedMode === 'full_round'
-          ? 'No modo ROUND COMPLETO, inclua TODAS as missões visivelmente pontuadas na mesa (incluindo M10 — aranha e caramujo intactos no centro = 20 pts, caso não tenham sido derrubados).'
-          : 'No modo EXECUÇÃO, liste TODAS as missões pelas quais o robô/anexo passou ou alterou neste trecho.'
-      }`;
+VERIFICAÇÃO DE COERÊNCIA INTERNA:
+${
+  droppedPass1Visible
+    ? `Na Etapa 1 foram vistas ${expectedVisibleCount} missões no enquadramento, mas nenhuma foi retornada na Etapa 2. Avalie objetivamente cada missão visível (completed, partial, failed ou inconclusive) sem inventar missões fora do quadro.`
+    : `Você listou conditionsMet cumpridas em uma missão porém estimou 0 pts. Revise se todas as condições ou pré-requisitos do PDF BIOGLOW foram cumpridos e devolva pontuação coerente com a evidência visual.`
+}`;
 
       try {
-        const rescueData = await invokeCandidate(cand, true, false, rescuePrompt);
+        const rescueData = await invokeCandidate(cand, skipReferences, false, rescuePrompt);
         const rescueList = extractRawMissionsArray(rescueData).filter((m) =>
           allowedCodesList.includes(normalizeMissionCode(m?.missionCode))
         );
-        const rescuePositive = rescueList.filter((m) => parseScoreNumber(m?.estimatedScore) > 0).length;
-        if (rescuePositive > positiveScoreCount || rescueList.length > validDetected.length) {
+        if (rescueList.length > 0 || !droppedPass1Visible) {
           return { parsedData: rescueData, shouldTryNextRoute: false };
         }
       } catch {
-        // Keep initial observation and let failover try next healthy route if available
+        // Keep initial observation cleanly
       }
 
-      return { parsedData: initialParsed, shouldTryNextRoute: true };
+      return { parsedData: initialParsed, shouldTryNextRoute: droppedPass1Visible };
     };
 
     for (let i = 0; i < queue.length; i++) {
@@ -2716,7 +2907,7 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
           parsedData.missionsDetected = listAfterRaw;
         }
 
-        const audited = await runZeroMissionRescueIfNeeded(cand, parsedData);
+        const audited = await runConsistencyAuditIfNeeded(cand, parsedData);
         parsedData = audited.parsedData;
 
         if (
@@ -2726,7 +2917,7 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
           if (!bestZeroFallback) {
             bestZeroFallback = { parsedData, candidate: cand };
           }
-          throw new Error(`${cand.model} retornou 0 pontos apesar de atividade/tapete — verificando outro modelo.`);
+          throw new Error(`${cand.model} omitiu missões visíveis da Etapa 1 — verificando outro modelo.`);
         }
 
         stickyRouteKey = cand.routeKey;
@@ -2845,25 +3036,81 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
 
     const photoNote =
       photoBatch.length > 1
-        ? `${photoBatch.length} fotos do tapete tiradas de ângulos diferentes. Integre todas as visões sem duplicar a mesma missão; some o resultado completo visível da mesa.`
+        ? `${photoBatch.length} fotos do tapete tiradas de ângulos diferentes (#0..#${photoBatch.length - 1}). Integre todas as visões sem duplicar a mesma missão; NÃO invente missões fora do enquadramento.`
         : 'Foto única do tapete da mesa BIOGLOW.';
 
-    const { parsedData, candidate } = await executeWithZeroLossFailover(
+    // ETAPA 1 — Inventário Visual sem gabarito anexo
+    const pass1 = await runPass1VisualInventory(
       photoMediaParts,
-      buildPrompt(photoNote),
-      45,
-      photoBatch.length > 1 ? `Analisando ${photoBatch.length} fotos do tapete` : 'Analisando foto do tapete',
-      { stage: 'visual_ai', currentPart: 1, totalParts: 1, completedParts: 0 },
-      false,
-      buildSlimPrompt(photoNote)
+      photoNote,
+      34,
+      photoBatch.length > 1 ? `Analisando ${photoBatch.length} fotos` : 'Analisando foto',
+      { stage: 'visual_ai', currentPart: 1, totalParts: 1, completedParts: 0 }
     );
-    onProgress(92, 'Motor BIOGLOW: calculando pontuação oficial e validando critérios...', {
+
+    const focusedCodesForPass2 =
+      pass1.succeeded && pass1.visibleCodes.length > 0
+        ? Array.from(new Set([...pass1.visibleCodes, ...cleanedInformed])).filter((c) => allowedCodesList.includes(c))
+        : cleanedInformed.length > 0
+        ? cleanedInformed
+        : pass1.succeeded
+        ? []
+        : allowedCodesList;
+
+    const focusedRefParts =
+      focusedCodesForPass2.length > 0 ? buildFocusedReferenceParts(focusedCodesForPass2, 6) : [];
+
+    let parsedData: any;
+    let candidate: RouteCandidate;
+
+    // Short-circuit cleanly when Pass 1 confirmed zero visible FLL missions and user requested specific missions (or non-mat image)
+    if (pass1.succeeded && pass1.visibleCodes.length === 0 && (cleanedInformed.length > 0 || pass1.outOfFrameZones.length > 0)) {
+      parsedData = {
+        robotActionsObserved: pass1.robotActionsObserved,
+        matZonesAudit: pass1.matZonesAudit || 'Nenhuma missão FLL BIOGLOW identificada no enquadramento.',
+        estimatedTotalScore: 0,
+        totalTimeFormatted: '00:00',
+        totalTimeSeconds: 0,
+        overallConfidence: 82,
+        summary:
+          cleanedInformed.length > 0
+            ? `Nenhuma das missões solicitadas (${cleanedInformed.join(', ')}) aparece visivelmente no enquadramento desta foto.`
+            : 'Nenhuma missão oficial da FLL BIOGLOW está visível no enquadramento desta mídia.',
+        trajectoryNotes: '',
+        mechanismNotes: '',
+        missionsDetected: [],
+      };
+      candidate = pass1.candidate || activeSlots.map((s) => ({
+        slotId: s.id,
+        provider: s.provider,
+        apiKey: s.apiKey,
+        model: s.preferredModel || 'gemini-2.5-flash',
+        routeKey: `slot${s.id}:${s.provider}`,
+      }))[0];
+    } else {
+      const stepRes = await executeWithZeroLossFailover(
+        photoMediaParts,
+        buildPrompt(photoNote, '', focusedCodesForPass2),
+        52,
+        photoBatch.length > 1 ? `Etapa 2 · Auditoria com gabarito (${photoBatch.length} fotos)` : 'Etapa 2 · Auditoria com gabarito',
+        { stage: 'visual_ai', currentPart: 1, totalParts: 1, completedParts: 0 },
+        focusedRefParts.length === 0,
+        buildSlimPrompt(photoNote),
+        undefined,
+        focusedRefParts,
+        pass1.visibleCodes.length
+      );
+      parsedData = stepRes.parsedData;
+      candidate = stepRes.candidate;
+    }
+
+    onProgress(92, 'Motor BIOGLOW: validando regras do PDF, gabarito e provas visuais...', {
       stage: 'scoring',
       currentPart: 1,
       totalParts: 1,
       completedParts: 1,
     });
-    const sanitized = sanitizeSegmentOutput(
+    const baseSanitized = sanitizeSegmentOutput(
       parsedData,
       allowedSanitizeList,
       hasGabarito,
@@ -2875,7 +3122,11 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
       gabaritoIndexLabelsByCode,
       rulebookSourceLabel
     );
-    const reportTotals = computeReportTotals(sanitized.missionsDetected as any);
+    const sanitized = await attachVisualProofCrops(baseSanitized, compressedList, pass1.metaByCode);
+    const reportTotals = computeReportTotals(
+      sanitized.missionsDetected as any,
+      (sanitized.notVisibleMissions || []) as any
+    );
     const doubtsList = sanitized.missionsDetected
       .filter((m) => m.needsVerification || m.status === 'inconclusive')
       .map((m) => `${m.missionCode}: ${m.verificationQuestion || m.uncertainties?.[0] || 'Confirmar condição visual na imagem.'}`);
@@ -3205,15 +3456,13 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
     const segmentDesc =
       normalizedMode === 'full_round'
         ? isSingleSegment
-          ? `Round completo (${label}). Analise o vídeo/quadros HD do início ao fim e audite todo o tapete.`
+          ? `Round completo (${label}). Analise o vídeo/quadros HD do início ao fim e audite apenas as missões visíveis no tapete.`
           : isLastSeg
-          ? `Parte FINAL ${i + 1}/${segments.length} (${label}). Registre ações finais E audite todo o tapete visível (M01–M15).`
-          : `Parte ${i + 1}/${segments.length} (${label}). Liste TODAS as missões vistas ou concluídas neste trecho.`
+          ? `Parte FINAL ${i + 1}/${segments.length} (${label}). Registre ações finais e audite as missões visíveis no enquadramento.`
+          : `Parte ${i + 1}/${segments.length} (${label}). Liste as missões visíveis e realizadas neste trecho.`
         : isSingleSegment
-        ? `Execução (${label}). Liste EXCLUSIVAMENTE as missões que o robô tocou/moveu comparando início vs movimento vs fim.`
-        : `Parte ${i + 1}/${segments.length} (${label}) da execução. Liste EXCLUSIVAMENTE as missões tocadas ou movidas pelo robô neste trecho.`;
-
-    const promptText = buildPrompt(segmentDesc, alreadyDetectedSummary);
+        ? `Execução (${label}). Liste EXCLUSIVAMENTE as missões visíveis que o robô tocou/moveu comparando início vs movimento vs fim.`
+        : `Parte ${i + 1}/${segments.length} (${label}) da execução. Liste EXCLUSIVAMENTE as missões visíveis tocadas ou movidas pelo robô neste trecho.`;
 
     try {
       const preparedVideoRef =
@@ -3221,10 +3470,11 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
           ? { sessionId: preparedSessionId, segmentIndex: seg.index, hasVideoClip: true }
           : undefined;
 
-      const { parsedData, candidate } = await executeWithZeroLossFailover(
-        preparedVideoRef ? loadSegmentFrameParts : await loadSegmentFrameParts(),
-        promptText,
-        basePct + 4,
+      // ETAPA 1 — Inventário Visual sem gabarito neste trecho
+      const pass1 = await runPass1VisualInventory(
+        loadSegmentFrameParts,
+        segmentDesc,
+        basePct + 2,
         isSingleSegment ? `Analisando vídeo (${label})` : `Parte ${i + 1}/${segments.length} (${label})`,
         {
           stage: 'visual_ai',
@@ -3232,9 +3482,39 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
           totalParts: segments.length,
           completedParts: completedMap.size,
         },
-        false,
-        buildSlimPrompt(segmentDesc, alreadyDetectedSummary),
         preparedVideoRef
+      );
+
+      const focusedCodesForSeg =
+        pass1.succeeded && pass1.visibleCodes.length > 0
+          ? Array.from(new Set([...pass1.visibleCodes, ...cleanedInformed])).filter((c) => allowedCodesList.includes(c))
+          : cleanedInformed.length > 0
+          ? cleanedInformed
+          : pass1.succeeded
+          ? []
+          : allowedCodesList;
+
+      const focusedSegRefs =
+        focusedCodesForSeg.length > 0 ? buildFocusedReferenceParts(focusedCodesForSeg, 6) : [];
+
+      const promptText = buildPrompt(segmentDesc, alreadyDetectedSummary, focusedCodesForSeg);
+
+      const { parsedData, candidate } = await executeWithZeroLossFailover(
+        preparedVideoRef ? loadSegmentFrameParts : await loadSegmentFrameParts(),
+        promptText,
+        basePct + 5,
+        isSingleSegment ? `Etapa 2 · Auditoria (${label})` : `Parte ${i + 1}/${segments.length} · Etapa 2`,
+        {
+          stage: 'visual_ai',
+          currentPart: i + 1,
+          totalParts: segments.length,
+          completedParts: completedMap.size,
+        },
+        focusedSegRefs.length === 0,
+        buildSlimPrompt(segmentDesc, alreadyDetectedSummary),
+        preparedVideoRef,
+        focusedSegRefs,
+        pass1.visibleCodes.length
       );
 
       onProgress(
@@ -3248,7 +3528,7 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
         }
       );
 
-      const sanitized = sanitizeSegmentOutput(
+      const baseSanitized = sanitizeSegmentOutput(
         parsedData,
         allowedSanitizeList,
         hasGabarito,
@@ -3260,26 +3540,29 @@ REVISE COM ATENÇÃO TODOS OS QUADROS E O VÍDEO:
         gabaritoIndexLabelsByCode,
         rulebookSourceLabel
       );
+
+      // Attach visual proof thumbnail crops from cached segment keyframes
+      const segFrames =
+        (pMeta?.keyframes && pMeta.keyframes.length > 0 ? pMeta.keyframes : undefined) ||
+        memoryFrameCache.get(frameKey) ||
+        [];
+      const segFrameB64s = segFrames.map((f) => f.base64Data).filter(Boolean);
+      const sanitized = await attachVisualProofCrops(baseSanitized, segFrameB64s, pass1.metaByCode);
+
       const usedLabel =
         candidate.apiKey === SERVER_GEMINI_KEY_TOKEN
           ? `Servidor Gemini (${candidate.model})`
           : `Chave ${candidate.slotId} (${candidate.provider}:${candidate.model})`;
       lastUsedLabel = usedLabel;
 
-      const suspiciousZeroResult =
-        sanitized.missionsDetected.length === 0 &&
-        (normalizedMode === 'full_round' || hasObservedMatActivityOrChanges(parsedData));
-
-      if (!suspiciousZeroResult) {
-        completedMap.set(seg.index, {
-          index: seg.index,
-          startSec: seg.startSec,
-          endSec: seg.endSec,
-          successfulModel: usedLabel,
-          sanitized,
-        });
-        saveProgressCheckpoint();
-      }
+      completedMap.set(seg.index, {
+        index: seg.index,
+        startSec: seg.startSec,
+        endSec: seg.endSec,
+        successfulModel: usedLabel,
+        sanitized,
+      });
+      saveProgressCheckpoint();
 
       partResults.push({
         startSec: seg.startSec,

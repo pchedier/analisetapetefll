@@ -236,7 +236,7 @@ test('BIOGLOW spatial map, Full Round vs Execution rules, and consistency checks
     'execution'
   );
   assert.match(execPrompt, /MODO EXECUÇÃO/i);
-  assert.match(execPrompt, /NÃO inclua missões intocadas.*M10/i);
+  assert.match(execPrompt, /NUNCA inclua missões fora do quadro ou intocadas/i);
 
   // Untouched M10 flagged in execution mode, accepted cleanly when intact in full_round mode
   const m10InExec = applyRulebookConsistencyChecks(

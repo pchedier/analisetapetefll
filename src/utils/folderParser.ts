@@ -29,7 +29,42 @@ export interface MissionReferenceValidation {
   warnings: string[];
 }
 
+import { BIOGLOW_OFFICIAL_MISSIONS } from '../data/bioglowMissions';
+
 const VALID_MISSION_RANGE = /^M(0[1-9]|1[0-5])$/;
+const OFFICIAL_MAX_BY_CODE = new Map(
+  BIOGLOW_OFFICIAL_MISSIONS.map((m) => [m.code.toUpperCase(), m.maxScore])
+);
+
+export function classifyTierState(
+  missionCode: string,
+  tierLabel: string,
+  points?: number
+): 'completa' | 'parcial' | 'incompleta' {
+  const lower = String(tierLabel || '').toLowerCase();
+  if (
+    lower === '0' ||
+    /^0\s+incomplet/.test(lower) ||
+    /\bincomplet[ao]s?\b/.test(lower) ||
+    /\bfalh(a|ou)\b/.test(lower) ||
+    /\bfail(ed)?\b/.test(lower) ||
+    points === 0
+  ) {
+    return 'incompleta';
+  }
+  if (/\bcomplet[ao]s?\b/.test(lower) || /\bconclu[ií]d[ao]s?\b/.test(lower)) {
+    return 'completa';
+  }
+  if (/\bparcial(mente)?\b/.test(lower) || /\bmetade\b/.test(lower)) {
+    return 'parcial';
+  }
+  const code = String(missionCode || '').trim().toUpperCase();
+  const maxS = OFFICIAL_MAX_BY_CODE.get(code) ?? 30;
+  if (typeof points === 'number' && points > 0) {
+    return points >= maxS ? 'completa' : 'parcial';
+  }
+  return 'parcial';
+}
 
 export function parseFolderRelativePath(relativePath: string): ParsedFolderFile {
   const normalized = relativePath.replace(/\\/g, '/').trim();
@@ -157,7 +192,7 @@ export function parseFolderRelativePath(relativePath: string): ParsedFolderFile 
     tierKey = points !== undefined ? `${points}pts` : 'completa';
     tierLabel = immediateFolder;
   } else if (hasValidPoints) {
-    state = 'parcial';
+    state = classifyTierState(missionCode, immediateFolder, points);
     tierKey = `${points}pts`;
     tierLabel = immediateFolder;
   } else {

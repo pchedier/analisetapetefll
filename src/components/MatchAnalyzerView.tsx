@@ -25,9 +25,11 @@ import {
   AnalysisReportTotals,
   DockLocation,
   FolderMissionReference,
+  GabaritoComparisonStatus,
   MatDockConfig,
   MissionResult,
   MissionStatus,
+  MissionVisibility,
   Round,
   RulebookKnowledge,
 } from '../types/fll';
@@ -79,7 +81,10 @@ interface MatchAnalyzerViewProps {
 
 interface DetectedMissionItem {
   missionCode: string;
-  status: 'completed' | 'partial' | 'failed' | 'inconclusive' | 'not_attempted';
+  status: 'completed' | 'partial' | 'failed' | 'inconclusive' | 'not_attempted' | 'not_visible';
+  visibility?: MissionVisibility;
+  matRegion?: string;
+  evidenceSnapshotBase64?: string;
   estimatedScore: number;
   maxScore?: number;
   timestampEstimate?: string;
@@ -87,9 +92,11 @@ interface DetectedMissionItem {
   conditionsMet?: string[];
   conditionsNotMet?: string[];
   uncertainties?: string[];
-  criteriaApplied?: string;
+  criteriaApplied?: string[] | string;
   scoreJustification?: string;
   referenceUsed?: string;
+  gabaritoComparisonNotes?: string;
+  gabaritoComparisonStatus?: GabaritoComparisonStatus;
   improvementSuggestion?: string;
   scoreConflictResolved?: boolean;
   confidence?: number;
@@ -109,6 +116,7 @@ interface AnalysisResultData {
   trajectoryNotes: string;
   mechanismNotes: string;
   missionsDetected: DetectedMissionItem[];
+  notVisibleMissions?: DetectedMissionItem[];
   reportTotals?: AnalysisReportTotals;
   doubtsList?: string[];
   improvementSuggestions?: string[];
@@ -212,6 +220,9 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
   const recordStartedAtRef = useRef<number>(0);
   const activeAbortRef = useRef<AbortController | null>(null);
 
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; title: string } | null>(null);
+  const [showNotVisibleList, setShowNotVisibleList] = useState(true);
+
   const configuredKeys = activeKeySlots.filter(
     (s) => s.enabled !== false && Boolean(s.apiKey.trim())
   );
@@ -221,10 +232,13 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
   );
   const normalizedMode = normalizeCaptureMode(captureMode);
   const editableScore = editableMissions.reduce(
-    (sum, m) => sum + (Number(m.estimatedScore) || 0),
+    (sum, m) => (m.status === 'not_visible' ? sum : sum + (Number(m.estimatedScore) || 0)),
     0
   );
-  const liveTotals = computeReportTotals(editableMissions as any);
+  const liveTotals = computeReportTotals(
+    editableMissions as any,
+    ((result?.notVisibleMissions || []) as any)
+  );
   const verificationPendingCount = editableMissions.filter((m) => m.needsVerification).length;
 
   const plannedSegments =
@@ -640,16 +654,19 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
   };
 
   const handleSaveRound = () => {
+    const notVisibleList = result?.notVisibleMissions || [];
     const missionResults: MissionResult[] = BIOGLOW_OFFICIAL_MISSIONS.map((m) => {
       const hit = editableMissions.find((e) => e.missionCode === m.code);
       if (!hit) {
+        const hiddenHit = notVisibleList.find((nv) => nv.missionCode === m.code);
         return {
           missionId: m.id,
           missionCode: m.code,
-          status: 'not_attempted' as MissionStatus,
+          status: (hiddenHit ? 'not_visible' : 'not_attempted') as MissionStatus,
           score: 0,
           attempts: 0,
           timeSpentSeconds: 0,
+          notes: hiddenHit?.scoreJustification,
         };
       }
       return {
@@ -657,7 +674,7 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
         missionCode: m.code,
         status: hit.status as MissionStatus,
         score: hit.estimatedScore,
-        attempts: 1,
+        attempts: hit.status === 'not_visible' ? 0 : 1,
         timeSpentSeconds: 0,
         notes: hit.evidenceDescription,
       };
@@ -1432,7 +1449,7 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
           </div>
 
           {result && (
-            <div className="grid grid-cols-4 gap-2 text-center border-b border-slate-800/80 pb-3">
+            <div className="grid grid-cols-5 gap-1.5 text-center border-b border-slate-800/80 pb-3">
               <div className="fd-surface-inset rounded-md py-2 px-1">
                 <div className="font-mono text-sm font-bold text-emerald-400 tabular-nums">
                   {liveTotals.completedCount}
@@ -1455,7 +1472,13 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
                 <div className="font-mono text-sm font-bold text-amber-300 tabular-nums">
                   {liveTotals.inconclusiveCount}
                 </div>
-                <div className="text-[10px] text-slate-400">Inconclusivas</div>
+                <div className="text-[10px] text-slate-400">Inconclus.</div>
+              </div>
+              <div className="fd-surface-inset rounded-md py-2 px-1">
+                <div className="font-mono text-sm font-bold text-slate-400 tabular-nums">
+                  {liveTotals.notVisibleCount ?? (result.notVisibleMissions?.length || 0)}
+                </div>
+                <div className="text-[10px] text-slate-500">Não visíveis</div>
               </div>
             </div>
           )}
@@ -1512,9 +1535,11 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
               {editableMissions.length === 0 ? (
                 <div className="py-5 px-4 fd-surface-inset rounded-lg text-xs text-slate-400 text-center space-y-3">
                   <div className="space-y-1">
-                    <p className="font-medium text-slate-200">Nenhuma missão pontuada detectada.</p>
+                    <p className="font-medium text-slate-200">
+                      Nenhuma missão pontuada visível detectada neste enquadramento.
+                    </p>
                     <p>
-                      Tente reanalisar com outro modelo ou adicionar as missões manualmente abaixo para ensinar a IA neste ângulo.
+                      A IA não inventa missões fora da câmera. Se quiser, tente outro modelo ou inclua manualmente abaixo.
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center justify-center gap-2">
@@ -1552,9 +1577,11 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
                       item.status === 'completed'
                         ? 'Concluída'
                         : item.status === 'partial'
-                        ? 'Parcial'
+                        ? 'Parcialmente concluída'
                         : item.status === 'inconclusive'
                         ? 'Inconclusiva'
+                        : item.status === 'not_visible'
+                        ? 'Não visível'
                         : 'Não concluída';
                     const statusColor =
                       item.status === 'completed'
@@ -1563,55 +1590,95 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
                         ? 'text-cyan-300'
                         : item.status === 'inconclusive'
                         ? 'text-amber-300'
+                        : item.status === 'not_visible'
+                        ? 'text-slate-500'
                         : 'text-rose-400';
+                    const criteriaText = Array.isArray(item.criteriaApplied)
+                      ? item.criteriaApplied.join(' + ')
+                      : item.criteriaApplied || item.scoreJustification;
+                    const visibilityLabel =
+                      item.visibility === 'partially_visible'
+                        ? 'Parcialmente visível'
+                        : item.visibility === 'not_visible'
+                        ? 'Fora de quadro'
+                        : 'Visível';
 
                     return (
                       <div key={item.missionCode} className="py-3 space-y-2">
                         <div className="flex items-start justify-between gap-3">
-                          <div className="min-w-0 space-y-1">
-                            <div className="flex items-center gap-2 text-xs flex-wrap">
-                              <span className="font-mono font-bold text-cyan-300">
-                                {item.missionCode}
-                              </span>
-                              <span className="font-semibold text-white truncate">
-                                {meta?.name || item.missionCode}
-                              </span>
-                              <span className={`font-mono text-[10px] font-semibold ${statusColor}`}>
-                                · {statusText}
-                              </span>
-                              {item.scoreConflictResolved && (
-                                <span className="font-mono text-[10px] text-emerald-300">
-                                  · Regra corrigiu 0 pts
+                          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                            {item.evidenceSnapshotBase64 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setLightboxImage({
+                                    src: item.evidenceSnapshotBase64!,
+                                    title: `${item.missionCode} · ${meta?.name || 'Prova Visual'}`,
+                                  })
+                                }
+                                className="w-20 h-14 rounded overflow-hidden border border-slate-700/80 hover:border-cyan-400 shrink-0 bg-[#060911] transition-colors"
+                                title="Ampliar recorte da evidência visual"
+                              >
+                                <img
+                                  src={item.evidenceSnapshotBase64}
+                                  alt={`Prova ${item.missionCode}`}
+                                  className="w-full h-full object-cover"
+                                />
+                              </button>
+                            )}
+                            <div className="min-w-0 space-y-1 flex-1">
+                              <div className="flex items-center gap-1.5 text-xs flex-wrap">
+                                <span className="font-mono font-bold text-cyan-300">
+                                  {item.missionCode}
                                 </span>
-                              )}
-                              {item.timestampEstimate && (
-                                <>
-                                  <span className="text-slate-600">·</span>
-                                  <span className="font-mono text-[11px] text-slate-400">
-                                    {item.timestampEstimate}
+                                <span className="font-semibold text-white truncate">
+                                  {meta?.name || item.missionCode}
+                                </span>
+                                <span className={`font-mono text-[10px] font-semibold ${statusColor}`}>
+                                  · {statusText}
+                                </span>
+                                <span className="font-mono text-[10px] text-slate-400">
+                                  · {visibilityLabel}
+                                  {item.matRegion ? ` (${item.matRegion})` : ''}
+                                </span>
+                                {item.scoreConflictResolved && (
+                                  <span className="font-mono text-[10px] text-emerald-300">
+                                    · Regra corrigiu
                                   </span>
-                                </>
+                                )}
+                                {item.timestampEstimate && (
+                                  <span className="font-mono text-[11px] text-slate-400">
+                                    · {item.timestampEstimate}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-xs text-slate-300 leading-relaxed">
+                                {item.evidenceDescription}
+                              </p>
+                              {item.gabaritoComparisonNotes && (
+                                <p className="text-[11px] text-cyan-200/85 leading-relaxed">
+                                  <strong className="text-cyan-300">Gabarito:</strong>{' '}
+                                  {item.gabaritoComparisonNotes}
+                                </p>
+                              )}
+                              {criteriaText && (
+                                <p className="text-[11px] text-slate-400 leading-relaxed">
+                                  <strong className="text-slate-300">Regra aplicada:</strong>{' '}
+                                  {criteriaText}
+                                </p>
+                              )}
+                              <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono text-slate-500">
+                                {item.referenceUsed && <span>Ref: {item.referenceUsed}</span>}
+                                {typeof item.confidence === 'number' && (
+                                  <span>· Confiança {item.confidence}%</span>
+                                )}
+                              </div>
+                              {item.improvementSuggestion && (
+                                <p className="text-[11px] text-cyan-300/90">
+                                  Dica robô: {item.improvementSuggestion}
+                                </p>
                               )}
                             </div>
-                            <p className="text-xs text-slate-300 leading-relaxed">
-                              {item.evidenceDescription}
-                            </p>
-                            {(item.criteriaApplied || item.scoreJustification) && (
-                              <p className="text-[11px] text-slate-400 leading-relaxed">
-                                <strong className="text-slate-300">Critério:</strong>{' '}
-                                {item.criteriaApplied || item.scoreJustification}
-                              </p>
-                            )}
-                            {item.referenceUsed && (
-                              <p className="text-[11px] font-mono text-slate-500">
-                                Ref: {item.referenceUsed}
-                              </p>
-                            )}
-                            {item.improvementSuggestion && (
-                              <p className="text-[11px] text-cyan-300/90">
-                                Dica robô: {item.improvementSuggestion}
-                              </p>
-                            )}
                           </div>
 
                           <div className="flex items-center gap-1.5 shrink-0">
@@ -1664,6 +1731,45 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
                       </div>
                     );
                   })}
+                </div>
+              )}
+
+              {/* Dedicated Block for Missions Not Visible in Framing */}
+              {result.notVisibleMissions && result.notVisibleMissions.length > 0 && (
+                <div className="fd-surface-inset rounded-lg p-3 space-y-2 text-xs border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setShowNotVisibleList((v) => !v)}
+                    className="w-full flex items-center justify-between text-left text-slate-400 hover:text-slate-200 font-medium"
+                  >
+                    <span>
+                      Não visíveis na mídia — Sem evidência visual suficiente ({result.notVisibleMissions.length})
+                    </span>
+                    {showNotVisibleList ? (
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                  {showNotVisibleList && (
+                    <div className="divide-y divide-slate-800/70 pt-1">
+                      {result.notVisibleMissions.map((nv) => {
+                        const meta = BIOGLOW_OFFICIAL_MISSIONS.find((m) => m.code === nv.missionCode);
+                        return (
+                          <div key={nv.missionCode} className="py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                            <div className="min-w-0">
+                              <span className="font-mono font-bold text-slate-400">{nv.missionCode}</span>{' '}
+                              <span className="text-slate-300">{meta?.name || nv.missionCode}</span>
+                              <p className="text-[10px] text-slate-500 truncate">
+                                {nv.scoreJustification || 'NÃO VISÍVEL — SEM EVIDÊNCIA VISUAL SUFICIENTE'}
+                              </p>
+                            </div>
+                            <span className="font-mono text-[10px] text-slate-500 shrink-0">0 pts</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1869,6 +1975,40 @@ export const MatchAnalyzerView: React.FC<MatchAnalyzerViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Cropped Visual Evidence Lightbox */}
+      {lightboxImage && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setLightboxImage(null)}
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="fd-surface rounded-xl max-w-2xl w-full overflow-hidden border border-slate-700"
+          >
+            <div className="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between text-xs">
+              <span className="font-mono font-semibold text-cyan-300">{lightboxImage.title}</span>
+              <button
+                type="button"
+                onClick={() => setLightboxImage(null)}
+                className="text-slate-400 hover:text-white"
+                aria-label="Fechar ampliação"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="bg-[#060911] p-2 flex items-center justify-center">
+              <img
+                src={lightboxImage.src}
+                alt={lightboxImage.title}
+                className="max-h-[75vh] w-auto object-contain rounded"
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

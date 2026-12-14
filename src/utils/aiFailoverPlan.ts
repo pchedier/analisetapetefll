@@ -1,3 +1,5 @@
+import type { GabaritoComparisonStatus, MissionVisibility } from '../types/fll';
+
 export type AiSlotProvider = 'gemini' | 'openrouter' | 'groq';
 
 export interface AiKeySlot {
@@ -66,8 +68,8 @@ export function extractRawMissionsArray(rawParsed: any): any[] {
 }
 
 /**
- * Checks whether the AI's own narrative fields report robot travel, piece movement, or mission zones,
- * which contradicts returning 0 detected missions / 0 score.
+ * Checks whether the AI's own narrative fields report concrete physical state changes or robot actions
+ * on a mission, while ignoring generic idle notes.
  */
 export function hasObservedMatActivityOrChanges(rawParsed: any): boolean {
   if (!rawParsed || typeof rawParsed !== 'object') return false;
@@ -85,21 +87,21 @@ export function hasObservedMatActivityOrChanges(rawParsed: any): boolean {
 
   if (!combined) return false;
 
-  // Explicit mission reference M01..M15 inside the narrative
+  const explicitlyZeroOnly =
+    /nenhum movimento|permaneceu completamente im[oó]vel durante todo|n[aã]o saiu da base em nenhum instante|sem evid[eê]ncia visual de altera[cç][aã]o/;
+  if (explicitlyZeroOnly.test(combined)) return false;
+
+  // Explicit mission reference M01..M15 paired with physical movement/state verbs
   if (/\bm0?[1-9]\b|\bm1[0-5]\b/.test(combined)) {
-    // Still avoid false positive if text only says "nenhuma missão M01..M15 foi executada" and no movement
     const activeVerbs =
       /mov|desloc|sa[ií]u|empurr|pux|acion|ergu|levant|solt|abert|elevad|abaix|encaix|entreg|troc|parou pr[oó]ximo|foi at[eé]|percorr|mudou|alterad|conclu|pontu|sement|trepadeira|drone|rocha|folha|formiga|fungo|plataforma|bengala|claraboia|escotilha|restaura|estac/;
     if (activeVerbs.test(combined)) return true;
   }
 
-  // Movement/interaction indicators outside pure static idle phrasing
   const movementOrZoneChange =
     /(?:saiu da|sa[ií]da|deslocou|percorreu|cruzou|atravessou|empurrou|puxou|acionou|levantou|ergueu|abaixou|soltou|abriu|encaixou|colocou|removeu|moviment|interagi|pr[oó]ximo [aà]s?\s*m\d|zona oeste|zona leste|centro|bases?\s*m1[3-5]|mudou de posi|trocou de rob[oô]|rob[oô] branco|segundo rob[oô])/;
-  const explicitlyZeroOnly =
-    /nenhum movimento|permaneceu completamente im[oó]vel durante todo|n[aã]o saiu da base em nenhum instante/;
 
-  return movementOrZoneChange.test(combined) && !explicitlyZeroOnly.test(combined);
+  return movementOrZoneChange.test(combined);
 }
 
 export interface RouteCandidate {
@@ -132,7 +134,6 @@ export function formatTimeMMSS(sec: number): string {
 
 /**
  * Computes optimal non-heavy segments for long FLL videos within a chosen trim window.
- * Both "Round Completo" and "Execução" cover the full chosen window so nothing is skipped!
  */
 export function computeVideoSegments(params: {
   totalDurationSec: number;
@@ -150,7 +151,6 @@ export function computeVideoSegments(params: {
   const clampedEnd = Math.min(safeTotal, Math.max(clampedStart + 1, rawEnd));
   const windowDur = clampedEnd - clampedStart;
 
-  // Legacy 'final_mat' keeps tail-window compatibility only if explicitly called
   if (params.captureMode === 'final_mat') {
     const focusStart = windowDur > 14 ? Math.max(clampedStart, clampedEnd - 14) : clampedStart;
     return [
@@ -163,7 +163,6 @@ export function computeVideoSegments(params: {
     ];
   }
 
-  // Split any video > 22s into lean ~18s parts (up to 24 parts, keeping even 10-min videos <= 25s/part)
   const partCount = windowDur <= 22 ? 1 : Math.min(24, Math.ceil(windowDur / 18));
 
   const segLen = windowDur / partCount;
@@ -184,12 +183,6 @@ export function computeVideoSegments(params: {
   return segments;
 }
 
-/**
- * Builds an ordered multi-key + multi-model execution queue:
- * - Starts with a healthy sticky route if one proved reliable on an earlier segment
- * - Walks Slot 1 -> Slot 2 -> Slot 3 cleanly
- * - Keeps cooled-down (recently 429/503) routes at the back so working keys take over immediately
- */
 export function buildFailoverRouteQueue(params: {
   slots: AiKeySlot[];
   modelsBySlotId: Record<number, string[]>;
@@ -225,7 +218,6 @@ export function buildFailoverRouteQueue(params: {
 
   const checkCool = params.isCooledDown || (() => false);
 
-  // Move sticky working route to #1 if NOT cooled down
   const sticky = params.stickyRouteKey
     ? candidates.find((c) => c.routeKey === params.stickyRouteKey && !checkCool(c.routeKey))
     : undefined;
@@ -238,7 +230,12 @@ export function buildFailoverRouteQueue(params: {
 
 export interface SanitizedMissionDetection {
   missionCode: string;
-  status: 'completed' | 'partial' | 'failed' | 'not_attempted' | 'inconclusive';
+  status: 'completed' | 'partial' | 'failed' | 'not_attempted' | 'inconclusive' | 'not_visible';
+  visibility?: MissionVisibility;
+  matRegion?: string;
+  boundingBox?: [number, number, number, number];
+  frameIndex?: number;
+  evidenceSnapshotBase64?: string;
   estimatedScore: number;
   maxScore?: number;
   timestampEstimate?: string;
@@ -249,12 +246,15 @@ export interface SanitizedMissionDetection {
   criteriaApplied?: string[];
   scoreJustification?: string;
   referenceUsed?: string;
+  gabaritoComparisonNotes?: string;
+  gabaritoComparisonStatus?: GabaritoComparisonStatus;
   improvementSuggestion?: string;
   scoreConflictResolved?: boolean;
   confidence: number;
   needsVerification?: boolean;
   verificationQuestion?: string;
   ruleReference?: string;
+  equipmentTouching?: boolean;
 }
 
 export interface SanitizedSegmentAnalysis {
@@ -268,15 +268,25 @@ export interface SanitizedSegmentAnalysis {
   trajectoryNotes: string;
   mechanismNotes: string;
   missionsDetected: SanitizedMissionDetection[];
+  notVisibleMissions?: SanitizedMissionDetection[];
   usedGabarito: boolean;
   usedVideoClip?: boolean;
   trainingRulesApplied: number;
   gabaritoWarning?: string;
 }
 
+function statusPriority(status: SanitizedMissionDetection['status']): number {
+  if (status === 'completed') return 5;
+  if (status === 'partial') return 4;
+  if (status === 'failed') return 3;
+  if (status === 'inconclusive') return 2;
+  if (status === 'not_attempted') return 1;
+  return 0; // not_visible
+}
+
 /**
- * Merges completed segments into one unified FLL score sheet without duplicating scores
- * or dropping missions observed in earlier segments—even across different AI models/providers.
+ * Merges completed segments into one unified FLL score sheet without duplicating scores,
+ * preserving concrete visible evidence over later `not_visible` segments.
  */
 export function mergeSegmentAnalyses(
   partResults: Array<{ startSec: number; endSec: number; successfulModel?: string; sanitized: SanitizedSegmentAnalysis }>,
@@ -285,6 +295,7 @@ export function mergeSegmentAnalyses(
   trainingRulesApplied: number
 ) {
   const mergedMap = new Map<string, SanitizedMissionDetection>();
+  const notVisibleMap = new Map<string, SanitizedMissionDetection>();
   const modelsUsedHistory: string[] = [];
 
   partResults.forEach(({ startSec, endSec, successfulModel, sanitized }, idx) => {
@@ -296,21 +307,54 @@ export function mergeSegmentAnalyses(
       partResults.length > 1
         ? `[Parte ${idx + 1}: ${formatTimeMMSS(startSec)}–${formatTimeMMSS(endSec)}]`
         : '';
-    const list = Array.isArray(sanitized?.missionsDetected) ? sanitized.missionsDetected : [];
 
-    for (const m of list) {
-      const code = String(m.missionCode || '').toUpperCase();
+    const visibleList = Array.isArray(sanitized?.missionsDetected) ? sanitized.missionsDetected : [];
+    const hiddenList = Array.isArray(sanitized?.notVisibleMissions) ? sanitized.notVisibleMissions : [];
+
+    for (const hm of hiddenList) {
+      const code = normalizeMissionCode(hm.missionCode);
+      if (!code) continue;
+      if (!mergedMap.has(code) && !notVisibleMap.has(code)) {
+        notVisibleMap.set(code, {
+          ...hm,
+          missionCode: code,
+          status: 'not_visible',
+          visibility: 'not_visible',
+          estimatedScore: 0,
+        });
+      }
+    }
+
+    for (const rawItem of visibleList) {
+      const code = normalizeMissionCode(rawItem.missionCode);
       if (!code) continue;
 
+      if (rawItem.status === 'not_visible' || rawItem.visibility === 'not_visible') {
+        if (!mergedMap.has(code) && !notVisibleMap.has(code)) {
+          notVisibleMap.set(code, {
+            ...rawItem,
+            missionCode: code,
+            status: 'not_visible',
+            visibility: 'not_visible',
+            estimatedScore: 0,
+          });
+        }
+        continue;
+      }
+
+      // Concrete visible detection supersedes prior not_visible
+      notVisibleMap.delete(code);
+
       const candidate: SanitizedMissionDetection = {
-        ...m,
-        needsVerification: Boolean(m.needsVerification),
-        verificationQuestion: m.verificationQuestion ? String(m.verificationQuestion) : undefined,
-        ruleReference: m.ruleReference ? String(m.ruleReference) : undefined,
-        timestampEstimate: m.timestampEstimate
+        ...rawItem,
+        missionCode: code,
+        needsVerification: Boolean(rawItem.needsVerification),
+        verificationQuestion: rawItem.verificationQuestion ? String(rawItem.verificationQuestion) : undefined,
+        ruleReference: rawItem.ruleReference ? String(rawItem.ruleReference) : undefined,
+        timestampEstimate: rawItem.timestampEstimate
           ? tag
-            ? `${tag} ${m.timestampEstimate}`
-            : m.timestampEstimate
+            ? `${tag} ${rawItem.timestampEstimate}`
+            : rawItem.timestampEstimate
           : tag || undefined,
       };
 
@@ -320,12 +364,16 @@ export function mergeSegmentAnalyses(
       } else {
         const prevScore = Number(prev.estimatedScore) || 0;
         const currScore = Number(candidate.estimatedScore) || 0;
-        const currBeatsInconclusive = prev.status === 'inconclusive' && candidate.status !== 'inconclusive';
-        if (
+        const currPrio = statusPriority(candidate.status);
+        const prevPrio = statusPriority(prev.status);
+        const currBeatsPrev =
           currScore > prevScore ||
           (currScore === prevScore &&
-            (currBeatsInconclusive || Number(candidate.confidence || 0) >= Number(prev.confidence || 0)))
-        ) {
+            (currPrio > prevPrio ||
+              (currPrio === prevPrio &&
+                Number(candidate.confidence || 0) >= Number(prev.confidence || 0))));
+
+        if (currBeatsPrev) {
           const combinedEvidence =
             prev.evidenceDescription && candidate.evidenceDescription !== prev.evidenceDescription
               ? `${candidate.evidenceDescription} (${prev.timestampEstimate || 'antes'}: ${prev.evidenceDescription})`
@@ -335,13 +383,23 @@ export function mergeSegmentAnalyses(
             needsVerification: candidate.needsVerification,
             verificationQuestion: candidate.verificationQuestion,
             ruleReference: candidate.ruleReference || prev.ruleReference,
+            evidenceSnapshotBase64: candidate.evidenceSnapshotBase64 || prev.evidenceSnapshotBase64,
+            boundingBox: candidate.boundingBox || prev.boundingBox,
+            matRegion: candidate.matRegion || prev.matRegion,
+            gabaritoComparisonNotes: candidate.gabaritoComparisonNotes || prev.gabaritoComparisonNotes,
+            gabaritoComparisonStatus: candidate.gabaritoComparisonStatus || prev.gabaritoComparisonStatus,
             criteriaApplied:
               candidate.criteriaApplied && candidate.criteriaApplied.length > 0
                 ? candidate.criteriaApplied
                 : prev.criteriaApplied,
             referenceUsed: candidate.referenceUsed || prev.referenceUsed,
             improvementSuggestion: candidate.improvementSuggestion || prev.improvementSuggestion,
-            evidenceDescription: combinedEvidence.slice(0, 450),
+            evidenceDescription: combinedEvidence.slice(0, 480),
+          });
+        } else if (!prev.evidenceSnapshotBase64 && candidate.evidenceSnapshotBase64) {
+          mergedMap.set(code, {
+            ...prev,
+            evidenceSnapshotBase64: candidate.evidenceSnapshotBase64,
           });
         }
       }
@@ -349,6 +407,9 @@ export function mergeSegmentAnalyses(
   });
 
   const mergedMissions = Array.from(mergedMap.values()).sort((a, b) =>
+    a.missionCode.localeCompare(b.missionCode)
+  );
+  const notVisibleMissions = Array.from(notVisibleMap.values()).sort((a, b) =>
     a.missionCode.localeCompare(b.missionCode)
   );
   const totalScore = mergedMissions.reduce((s, m) => s + (Number(m.estimatedScore) || 0), 0);
@@ -389,6 +450,7 @@ export function mergeSegmentAnalyses(
     partialCount: mergedMissions.filter((m) => m.status === 'partial').length,
     failedCount: mergedMissions.filter((m) => m.status === 'failed').length,
     inconclusiveCount: mergedMissions.filter((m) => m.status === 'inconclusive').length,
+    notVisibleCount: notVisibleMissions.length,
     conflictsResolvedCount: mergedMissions.filter((m) => m.scoreConflictResolved).length,
   };
 
@@ -424,6 +486,7 @@ export function mergeSegmentAnalyses(
       .join(' ')
       .slice(0, 600),
     missionsDetected: mergedMissions,
+    notVisibleMissions,
     reportTotals,
     doubtsList,
     improvementSuggestions,

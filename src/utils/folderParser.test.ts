@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseFolderRelativePath, validateMissionReference } from './folderParser';
+import { classifyTierState, parseFolderRelativePath, validateMissionReference } from './folderParser';
 
 test('parseFolderRelativePath parses M01/completa correctly', () => {
   const res = parseFolderRelativePath('Drive_FrancoDroid/M01/completa/foto_topo.jpg');
@@ -8,6 +8,16 @@ test('parseFolderRelativePath parses M01/completa correctly', () => {
   assert.equal(res.missionCode, 'M01');
   assert.equal(res.state, 'completa');
   assert.equal(res.fileName, 'foto_topo.jpg');
+});
+
+test('classifyTierState detects completa when points equal mission maxScore (M02/30, M03/30, M04/30, M11/20)', () => {
+  assert.equal(classifyTierState('M02', '30 pontos', 30), 'completa');
+  assert.equal(classifyTierState('M03', '30 pontos', 30), 'completa');
+  assert.equal(classifyTierState('M04', '30 pontos', 30), 'completa');
+  assert.equal(classifyTierState('M11', '20 pontos', 20), 'completa');
+  assert.equal(classifyTierState('M12', '20 pontos', 20), 'parcial');
+  assert.equal(classifyTierState('M02', '10 pontos', 10), 'parcial');
+  assert.equal(classifyTierState('M04', '0 pontos', 0), 'incompleta');
 });
 
 test('parseFolderRelativePath parses Missao 02/parcialmente correctly', () => {
